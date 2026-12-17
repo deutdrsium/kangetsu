@@ -115,6 +115,18 @@ pub mod imp {
 
             // Build the pipeline
             let pipeline = gst::ElementFactory::make("playbin3").build().unwrap();
+            pipeline.connect("source-setup", false, |args| {
+                let source = args.get(1)?.get::<gst::Element>().ok()?;
+                source.find_property("extra-headers")?;
+                source.find_property("location")?;
+                let uri = source.property::<Option<String>>("location")?;
+                let token = JELLYFIN_CLIENT.stream_token(&uri)?;
+                let headers = gst::Structure::builder("headers")
+                    .field("X-Emby-Token", token)
+                    .build();
+                source.set_property("extra-headers", headers);
+                None
+            });
 
             // Initialize the mpris server
             #[cfg(target_os = "linux")]

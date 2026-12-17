@@ -4,16 +4,19 @@ use std::{
 };
 
 mod app;
-#[cfg(windows)]
-mod window_placement;
 mod arg;
 mod config;
 mod gstl;
 mod macros;
 #[cfg(target_os = "linux")]
 mod mpris_common;
+mod redact;
 mod ui;
 mod utils;
+#[cfg(windows)]
+mod wincred;
+#[cfg(windows)]
+mod window_placement;
 
 pub mod client;
 
@@ -73,6 +76,27 @@ pub fn locale_dir() -> &'static str {
 
 pub fn run() -> gtk::glib::ExitCode {
     Args::parse().init();
+    #[cfg(windows)]
+    if wincred::migrate().is_err() {
+        // Never print parsing errors, which may quote the old keyfile.
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                MB_ICONERROR,
+                MessageBoxW,
+            },
+            core::{
+                HSTRING,
+                w,
+            },
+        };
+        let message = "Unable to secure saved accounts. Check Windows Credential Manager and settings file permissions, then restart Kangetsu.";
+        tracing::error!("{message}");
+        // The portable build has no console and GTK has not started yet.
+        unsafe {
+            let _ = MessageBoxW(None, &HSTRING::from(message), w!("Kangetsu"), MB_ICONERROR);
+        }
+        return gtk::glib::ExitCode::FAILURE;
+    }
     // Initialize gettext
     setlocale(LocaleCategory::LcAll, String::new());
     bind_textdomain_codeset(GETTEXT_PACKAGE, "UTF-8").expect("Failed to set textdomain codeset");

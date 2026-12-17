@@ -144,6 +144,9 @@ impl TsukimiMPV {
                 init.set_property("config", true)?;
                 init.set_property("config-dir", SETTINGS.mpv_config_dir())?;
             }
+            // Native logs bypass the Rust diagnostic filter and can dump headers.
+            init.set_property("terminal", false)?;
+            init.set_property("log-file", "")?;
             init.set_property("input-vo-keyboard", true)?;
             init.set_property("input-default-bindings", true)?;
             // Some Emby servers filter stream requests by the leading product.
@@ -328,12 +331,28 @@ impl TsukimiMPV {
     }
 
     fn command(&self, cmd: &'static str, args: &[&str]) {
+        // The worker also handles external URLs. Explicitly reset any prior
+        // server header before opening a different origin, including subtitles.
+        let headers = matches!(cmd, "loadfile" | "sub-add").then(|| {
+            crate::client::jellyfin_client::JELLYFIN_CLIENT
+                .stream_token(args[0])
+                .map(|token| format!("X-Emby-Token: {token}"))
+                .unwrap_or_default()
+        });
         // Use argv to keep server-provided URLs out of mpv's command language.
         let args = std::iter::once(cmd)
             .chain(args.iter().copied())
             .map(CString::new)
             .collect::<Result<Vec<_>, _>>();
         self.enqueue(move |mpv, tx| {
+            if let Some(headers) = headers
+                && mpv.set_property("http-header-fields", headers).is_err()
+            {
+                let _ = tx.send(ListenEvent::Error(
+                    "Could not configure stream headers".into(),
+                ));
+                return;
+            }
             let result = match args {
                 Ok(args) => {
                     let mut argv: Vec<_> = args

@@ -2,7 +2,6 @@ use std::{
     env,
     fs::File,
     io,
-    sync::Mutex,
 };
 
 use clap::Parser;
@@ -51,7 +50,10 @@ impl Args {
     ///
     /// Panics if the log file cannot be opened.
     fn init_tracing_subscriber(&self) {
-        let builder = tracing_subscriber::fmt().with_timer(ChronoLocal::rfc_3339());
+        use crate::redact::EventWriter;
+        let builder = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_timer(ChronoLocal::rfc_3339());
 
         let builder = match self.log_level.as_deref() {
             Some("error") => builder.with_max_level(LevelFilter::ERROR),
@@ -63,20 +65,20 @@ impl Args {
         };
 
         match &self.log_file {
-            None => builder.with_writer(io::stderr).init(),
+            None => builder
+                .with_writer(|| EventWriter::new(io::stderr()))
+                .init(),
             Some(f) => {
                 let tracing_writer = match File::create(f) {
-                    Ok(f) => f,
+                    Ok(f) => std::sync::Arc::new(f),
                     Err(e) => {
                         error!("Failed to create tracing file {}", e);
                         return;
                     }
                 };
 
-                info!("Logging to file {}", f);
                 builder
-                    .with_ansi(false)
-                    .with_writer(Mutex::new(tracing_writer))
+                    .with_writer(move || EventWriter::new(std::sync::Arc::clone(&tracing_writer)))
                     .init()
             }
         }
@@ -139,7 +141,10 @@ impl Args {
         let root = dirs::config_local_dir()
             .expect("Failed to get %LOCALAPPDATA%")
             .join(crate::CLIENT_ID);
-        let cache = self.xdg_cache_home.as_ref().map(std::path::PathBuf::from)
+        let cache = self
+            .xdg_cache_home
+            .as_ref()
+            .map(std::path::PathBuf::from)
             .unwrap_or_else(|| root.join("cache"));
         // Configure GLib before it caches the paths or starts worker threads.
         unsafe {
@@ -158,17 +163,11 @@ impl Args {
         self.init_config_dirs();
 
         std::panic::set_hook(Box::new(|info| {
-            if let Some(s) = info.payload().downcast_ref::<&str>() {
-                eprintln!("{s}");
-            } else if let Some(s) = info.payload().downcast_ref::<String>() {
-                eprintln!("{s}");
-            }
+            // Panic payloads can contain arbitrary server responses or request bodies.
             if let Some(loc) = info.location() {
                 eprintln!("At {}:{}", loc.file(), loc.line());
             }
         }));
-
-        info!("Args: {:?}", self);
 
         info!(
             "Application Version: {}, Platform: {} {}, CPU Architecture: {}",
