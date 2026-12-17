@@ -44,6 +44,15 @@ mod imp {
 
             let window = crate::Window::new(&self.obj());
             window.load_window_state();
+            #[cfg(windows)]
+            if std::env::var_os("KANGETSU_DPI_LOG").is_some() {
+                window.connect_map(|window| {
+                    if let Some(surface) = window.surface() {
+                        log_dpi(&surface);
+                        surface.connect_enter_monitor(|surface, _| log_dpi(surface));
+                    }
+                });
+            }
             window.present();
         }
     }
@@ -76,6 +85,30 @@ mod imp {
             );
         }
     }
+}
+
+#[cfg(windows)]
+fn log_dpi(surface: &gtk::gdk::Surface) {
+    use glib::translate::ToGlibPtr;
+    use windows::Win32::{Foundation::HWND, UI::HiDpi::GetDpiForWindow};
+
+    unsafe extern "C" {
+        fn gdk_win32_surface_get_handle(surface: *mut gtk::gdk::ffi::GdkSurface) -> HWND;
+    }
+
+    // The Win32 backend owns the HWND for the lifetime of the mapped surface.
+    let dpi = unsafe { GetDpiForWindow(gdk_win32_surface_get_handle(surface.to_glib_none().0)) };
+    let settings = gtk::Settings::for_display(&surface.display());
+    tracing::info!(
+        "GTK {}.{}.{} GetDpiForWindow={} GDK surface scale={} gtk-xft-dpi={} gtk-font-name={}",
+        gtk::major_version(),
+        gtk::minor_version(),
+        gtk::micro_version(),
+        dpi,
+        surface.scale(),
+        settings.gtk_xft_dpi(),
+        settings.gtk_font_name().unwrap_or_default(),
+    );
 }
 
 glib::wrapper! {

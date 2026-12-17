@@ -1,46 +1,14 @@
-name: Build
-
+name: Kangetsu portable
 on:
   workflow_dispatch:
-  push:
-    paths-ignore:
-      - "docs/**"
-      - "**/.gitignore"
-      - "**/.dockerignore"
-      - "LICENSE"
-      - "**/*.md"
   pull_request:
-    branches:
-      - "main"
-    paths-ignore:
-      - "docs/**"
-      - "**/.gitignore"
-      - "**/.dockerignore"
-      - "LICENSE"
-      - "**/*.md"
+    branches: [kangetsu]
+  push:
+    branches: [kangetsu]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  lint:
-    name: Lint
-    uses: ./.github/workflows/lint.yaml
-    secrets: inherit
-
-  linux:
-    name: Linux
-    uses: ./.github/workflows/build_linux.yml
-    secrets: inherit
-
   windows:
-    name: Windows
     uses: ./.github/workflows/build_windows.yml
-    secrets: inherit
-
-  artifacts:
-    name: Artifacts
-    if: ${{ github.event_name != 'pull_request' }}
-    uses: ./.github/workflows/artifacts.yml
-    needs: [linux, windows]
-    secrets: inherit

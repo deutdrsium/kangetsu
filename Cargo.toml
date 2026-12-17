@@ -91,6 +91,7 @@ windows = { version = "0.62.2", features = [
   "Win32_Security",
   "Win32_System_IO",
   "Win32_System_Power",
+  "Win32_UI_HiDpi",
 ] }
 
 [profile.release]

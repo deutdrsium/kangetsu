@@ -96,7 +96,15 @@ impl Default for TsukimiMPV {
             }
             init.set_property("input-vo-keyboard", true)?;
             init.set_property("input-default-bindings", true)?;
-            init.set_property("user-agent", crate::USER_AGENT.as_str())?;
+            // Some Emby servers filter stream requests by the leading product.
+            // Name the upstream playback implementation and identify this fork too.
+            let user_agent = format!(
+                "Tsukimi/26.6.1 - {} ({}/{})",
+                std::env::consts::OS,
+                crate::CLIENT_ID,
+                crate::config::version(),
+            );
+            init.set_property("user-agent", user_agent)?;
             init.set_property("video-timing-offset", 0)?;
             init.set_property("video-sync", "audio")?;
             match SETTINGS.mpv_video_output() {

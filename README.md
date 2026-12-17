@@ -1,4 +1,28 @@
-# tsukimi
+# Kangetsu
+
+Kangetsu 是基于 [Tsukimi v26.6.1](https://github.com/tsukinaha/tsukimi/tree/v26.6.1) 的 Windows 分支，沿用 GPL-3.0 许可。感谢 Tsukimi 原作者和贡献者。两个应用可以共存，首次使用请重新登录。
+
+Kangetsu is a Windows fork of [Tsukimi v26.6.1](https://github.com/tsukinaha/tsukimi/tree/v26.6.1), licensed under [GPL-3.0](LICENSE). Credit goes to the Tsukimi authors and contributors. Settings and caches live under `%LOCALAPPDATA%\Kangetsu`. Sign in again on first use. This baseline still stores credentials in plaintext.
+
+## Windows portable build
+
+Use Windows x64, PowerShell 7.4+, Git, winget and 7-Zip (`7z.exe` on PATH). Setup installs or updates `C:\msys64` and Rust GNU via rustup. Close other MSYS2 shells first.
+
+```powershell
+pwsh -File tools/windows/setup-toolchain.ps1
+pwsh -File tools/windows/build.ps1
+```
+
+Extract all of `dist/kangetsu-portable.zip` and run `kangetsu-portable\bin\Kangetsu.exe`. No installer is needed. The build uses Cargo.lock, Rust 1.100.1, a SHA-256 checked libmpv archive and a `testing` placeholder. MSYS2 rolls forward. Each zip records the native package versions in `msys2-packages.txt`.
+
+To record display diagnostics at startup and when entering another monitor, run from the extracted folder before signing in.
+
+```powershell
+$env:KANGETSU_DPI_LOG = '1'
+.\bin\Kangetsu.exe --log-file "$PWD\dpi.log"
+```
+
+## Upstream Tsukimi README
 A simple third-party Jellyfin client for Linux.
 
 [![Telegram](https://img.shields.io/badge/-Telegram_Group-red?color=blue&logo=telegram&logoColor=white)](https://t.me/tsukimi_frying_crab) ![Commit Activity](https://img.shields.io/github/commit-activity/m/tsukinaha/Tsukimi/main) ![Top Language](https://img.shields.io/github/languages/top/tsukinaha/Tsukimi) ![Github License](https://img.shields.io/github/license/tsukinaha/Tsukimi) [![Linux CI](https://github.com/tsukinaha/tsukimi/actions/workflows/build_linux.yml/badge.svg)](https://github.com/tsukinaha/tsukimi/actions/workflows/build_linux.yml) [![Flathub Version](https://img.shields.io/flathub/v/moe.tsuna.tsukimi?color=white)](https://flathub.org/apps/details/moe.tsuna.tsukimi) [![Wiki](https://img.shields.io/badge/-Wiki-red?color=blue&logo=github&logoColor=white)](https://github.com/tsukinaha/tsukimi/wiki)

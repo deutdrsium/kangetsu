@@ -18,9 +18,13 @@ fn main() {
     {
         resources::compile();
 
-        let translatable_files = potfiles::collect();
-        potfiles::write(&translatable_files);
-        gettext::update_pot(&translatable_files);
+        // Keep ordinary Windows builds from rewriting the tracked catalogs.
+        println!("cargo:rerun-if-env-changed=KANGETSU_UPDATE_POT");
+        if std::env::var_os("KANGETSU_UPDATE_POT").is_some() {
+            let translatable_files = potfiles::collect();
+            potfiles::write(&translatable_files);
+            gettext::update_pot(&translatable_files);
+        }
         gettext::compile_po();
 
         windows::embed_manifest();
