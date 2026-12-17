@@ -4,45 +4,20 @@
 use adw::prelude::*;
 use gettextrs::gettext;
 use glib::Object;
-use gtk::{
-    Builder,
-    PopoverMenu,
-    gdk::Rectangle,
-    gio,
-    glib,
-    subclass::prelude::*,
-};
+use gtk::{Builder, PopoverMenu, gdk::Rectangle, gio, glib, subclass::prelude::*};
 use itertools::Itertools;
 
 use super::{
     mpvglarea::MPVGLArea,
-    tsukimi_mpv::{
-        ChapterList,
-        ListenEvent,
-        MPV_EVENT_CHANNEL,
-        MpvTrack,
-        MpvTracks,
-        PAUSED,
-        TrackSelection,
-        TsukimiMPV,
-    },
+    tsukimi_mpv::{ChapterList, ListenEvent, MpvTrack, MpvTracks, TrackSelection, TsukimiMPV},
     video_scale::VideoScale,
 };
 use crate::{
     client::{
         error::UserFacingError,
-        jellyfin_client::{
-            BackType,
-            JELLYFIN_CLIENT,
-        },
-        structs::{
-            Back,
-            MediaSegmentType,
-            MediaSource,
-            MediaStream,
-        },
+        jellyfin_client::{BackType, JELLYFIN_CLIENT},
+        structs::{Back, MediaSegmentType, MediaSource, MediaStream},
     },
-    close_on_error,
     ui::{
         GlobalToast,
         models::SETTINGS,
@@ -50,19 +25,12 @@ use crate::{
         widgets::{
             check_row::CheckRow,
             item::SelectedVideoSubInfo,
-            item_utils::{
-                make_subtitle_version_choice,
-                make_video_version_choice_from_matcher,
-            },
+            item_utils::{make_subtitle_version_choice, make_video_version_choice_from_matcher},
             song_widget::format_duration,
             window::Window,
         },
     },
-    utils::{
-        spawn,
-        spawn_g_timeout,
-        spawn_tokio,
-    },
+    utils::{spawn, spawn_g_timeout, spawn_tokio},
 };
 
 const MIN_MOTION_TIME: i64 = 100000;
@@ -113,38 +81,23 @@ pub struct FallbackContext {
 
 mod imp {
 
-    use std::cell::{
-        Cell,
-        RefCell,
-    };
+    use std::cell::{Cell, RefCell};
 
     use adw::prelude::*;
     use gettextrs::gettext;
     use glib::subclass::InitializingObject;
-    use gtk::{
-        CompositeTemplate,
-        PopoverMenu,
-        ShortcutsWindow,
-        glib,
-        subclass::prelude::*,
-    };
+    use gtk::{CompositeTemplate, PopoverMenu, ShortcutsWindow, glib, subclass::prelude::*};
     #[cfg(target_os = "linux")]
     use mpris_server::LocalServer;
     use once_cell::sync::OnceCell;
 
     use crate::{
         APP_ID,
-        client::structs::{
-            Back,
-            MediaSegment,
-        },
+        client::structs::{Back, MediaSegment},
         ui::{
             models::SETTINGS,
             mpv::{
-                VolumeBar,
-                menu_actions::MenuActions,
-                mpvglarea::MPVGLArea,
-                video_scale::VideoScale,
+                VolumeBar, menu_actions::MenuActions, mpvglarea::MPVGLArea, video_scale::VideoScale,
             },
             provider::tu_item::TuItem,
             widgets::action_row::AActionRow,
@@ -238,6 +191,7 @@ mod imp {
         pub queued_playback_direct_mode: RefCell<Option<super::PlaybackDirectMode>>,
         pub retrying_playback: Cell<bool>,
         pub allow_fallback: Cell<bool>,
+        pub generation: Cell<u64>,
     }
 
     #[glib::object_subclass]
@@ -308,6 +262,12 @@ mod imp {
 
     #[glib::derived_properties]
     impl ObjectImpl for MPVPage {
+        fn dispose(&self) {
+            if let Some(popover) = self.popover.take() {
+                popover.unparent();
+            }
+        }
+
         fn constructed(&self) {
             self.parent_constructed();
 
@@ -337,8 +297,6 @@ mod imp {
                         .build();
                 }
             });
-
-            obj.listen_events();
 
             // Initialize MPRIS server
             #[cfg(target_os = "linux")]
@@ -457,10 +415,14 @@ impl MPVPage {
             .replace(Some(next_mode));
         self.mpv().stop();
 
+        let generation = self.imp().generation.get();
         spawn_g_timeout(glib::clone!(
             #[weak(rename_to = obj)]
             self,
             async move {
+                if obj.imp().generation.get() != generation {
+                    return;
+                }
                 obj.play(
                     context.selected,
                     item,
@@ -478,6 +440,15 @@ impl MPVPage {
         &self, selected: Option<SelectedVideoSubInfo>, item: TuItem, episode_list: Vec<TuItem>,
         video_matcher: Option<String>, start_seconds: f64,
     ) {
+        let imp = self.imp();
+        let generation = imp.generation.get().wrapping_add(1);
+        imp.generation.set(generation);
+        if let Err(error) = imp.video.imp().prepare(self) {
+            tracing::error!("Playback setup api={:?}: {error:#}", imp.video.api());
+            imp.video.imp().shutdown();
+            self.playback_failed();
+            return;
+        }
         let (title1, title2) = if let Some(series_name) = item.series_name() {
             let episode_info = format!(
                 "S{}E{}: {}",
@@ -504,6 +475,7 @@ impl MPVPage {
 
         let id = item.id();
         self.imp().video_scale.reset_scale();
+        self.mpv().position.set(0.0);
         self.reset_skippable_segments();
 
         // If the video_matcher is None, field wont be updated
@@ -536,6 +508,9 @@ impl MPVPage {
             self,
             async move {
                 let imp = obj.imp();
+                if imp.generation.get() != generation {
+                    return;
+                }
                 imp.spinner.set_visible(true);
                 imp.loading_box.set_visible(true);
                 imp.network_speed_label
@@ -544,7 +519,7 @@ impl MPVPage {
                 let sub_stream_index = selected.as_ref().map(|s| s.sub_index);
                 let media_source_id = selected.as_ref().map(|s| s.media_source_id.clone());
                 let id_clone = id.to_owned();
-                let playback_info = match spawn_tokio(async move {
+                let result = spawn_tokio(async move {
                     JELLYFIN_CLIENT
                         .get_playbackinfo(
                             &id_clone,
@@ -555,8 +530,11 @@ impl MPVPage {
                         )
                         .await
                 })
-                .await
-                {
+                .await;
+                if imp.generation.get() != generation {
+                    return;
+                }
+                let playback_info = match result {
                     Ok(playback_info) => playback_info,
                     Err(e) => {
                         obj.mark_stream_failed();
@@ -646,9 +624,16 @@ impl MPVPage {
                     _ => None,
                 };
 
+                if imp.generation.get() != generation {
+                    return;
+                }
                 imp.suburl.replace(sub_url);
 
-                let video_url = match media_source_stream_url(media_source).await {
+                let video_url = media_source_stream_url(media_source).await;
+                if imp.generation.get() != generation {
+                    return;
+                }
+                let video_url = match video_url {
                     Some(video_url) => video_url,
                     None => {
                         obj.mark_stream_failed();
@@ -657,7 +642,10 @@ impl MPVPage {
                     }
                 };
 
-                imp.video.play(&video_url, start_seconds);
+                let url = JELLYFIN_CLIENT.get_streaming_url(&video_url).await;
+                if imp.generation.get() == generation {
+                    imp.video.play(&url, start_seconds);
+                }
             }
         ));
         self.notify_playing();
@@ -795,11 +783,35 @@ impl MPVPage {
 
     // TODO: Use GAction instead of listening to each button
     fn bind_tracks<const A: bool>(&self, tracks: Vec<MpvTrack>, listbox: &gtk::ListBox) {
-        while let Some(row) = listbox.first_child() {
-            listbox.remove(&row);
+        // mpv includes the selection in track-list. Never query it synchronously
+        // from GTK, or rebuild the focused popup just because selection changed.
+        let track_id = tracks
+            .iter()
+            .find(|track| track.selected)
+            .map_or(0, |t| t.id);
+        let rows = listbox.observe_children();
+        if rows.n_items() as usize == tracks.len() + 1
+            && tracks.iter().enumerate().all(|(i, track)| {
+                rows.item(i as u32 + 1)
+                    .and_downcast::<CheckRow>()
+                    .is_some_and(|row| {
+                        *row.imp().track_id.borrow() == track.id
+                            && row.title() == track.title
+                            && row.subtitle().as_deref() == Some(track.lang.as_str())
+                    })
+            })
+        {
+            for i in 0..rows.n_items() {
+                if let Some(row) = rows.item(i).and_downcast::<CheckRow>()
+                    && *row.imp().track_id.borrow() == track_id
+                {
+                    row.imp().check.set_active(true);
+                    break;
+                }
+            }
+            return;
         }
-
-        let track_id = self.imp().video.get_track_id(if A { "aid" } else { "sid" });
+        listbox.remove_all();
 
         let row = CheckRow::new();
         row.set_title("None");
@@ -807,6 +819,8 @@ impl MPVPage {
             row.imp().check.get().set_active(true);
         }
         let none_check = &row.imp().check.get();
+        // Let the row handle clicks on the indicator too.
+        none_check.set_can_target(false);
         row.connect_activated(glib::clone!(
             #[weak(rename_to = obj)]
             self,
@@ -818,10 +832,12 @@ impl MPVPage {
 
         for track in tracks {
             let row = CheckRow::new();
-            row.set_title(&track.title.replace('&', "&amp;"));
-            row.set_subtitle(&track.lang.replace('&', "&amp;"));
+            row.set_use_markup(false);
+            row.set_title(&track.title);
+            row.set_subtitle(&track.lang);
             row.imp().track_id.replace(track.id);
             let check = &row.imp().check.get();
+            check.set_can_target(false);
             check.set_group(Some(none_check));
             if track.id == track_id {
                 check.set_active(true);
@@ -910,73 +926,104 @@ impl MPVPage {
         mpv.display_stats_toggle();
     }
 
-    fn listen_events(&self) {
-        glib::spawn_future_local(glib::clone!(
-            #[weak(rename_to = obj)]
-            self,
-            async move {
-                while let Ok(value) = MPV_EVENT_CHANNEL.rx.recv_async().await {
-                    match value {
-                        ListenEvent::Duration(value) => {
-                            obj.update_duration(value);
+    pub(super) fn listen_events(
+        &self, events: flume::Receiver<ListenEvent>,
+    ) -> glib::JoinHandle<()> {
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            while let Ok(value) = events.recv_async().await {
+                let Some(obj) = weak.upgrade() else { break };
+                if obj.current_video().is_none() && !matches!(value, ListenEvent::Shutdown) {
+                    continue;
+                }
+                match value {
+                    ListenEvent::Duration(value) => {
+                        obj.update_duration(value);
+                    }
+                    ListenEvent::PausedForCache(true) | ListenEvent::Seek => {
+                        obj.update_seeking(true);
+                    }
+                    ListenEvent::PausedForCache(false) | ListenEvent::PlaybackRestart => {
+                        let was_seeking = obj.get_seeking();
+                        obj.update_seeking(false);
+                        if was_seeking {
+                            obj.handle_callback(BackType::Back);
                         }
-                        ListenEvent::PausedForCache(true) | ListenEvent::Seek => {
-                            obj.update_seeking(true);
+                    }
+                    ListenEvent::Eof(value) => {
+                        obj.on_end_file(value);
+                    }
+                    ListenEvent::Error(value) => {
+                        obj.on_error(&value);
+                    }
+                    ListenEvent::Pause(value) => {
+                        obj.mpv().paused.set(value);
+                        obj.on_pause_update(value);
+                    }
+                    ListenEvent::CacheSpeed(value) => {
+                        obj.on_cache_speed_update(value);
+                    }
+                    ListenEvent::FileLoaded => {
+                        obj.on_file_loaded();
+                    }
+                    ListenEvent::TrackList(value) => {
+                        obj.set_audio_and_video_tracks_dropdown(value);
+                    }
+                    ListenEvent::Volume(value) => {
+                        obj.volume_cb(value);
+                    }
+                    ListenEvent::Speed(value) => {
+                        obj.speed_cb(value);
+                    }
+                    ListenEvent::Shutdown => {
+                        tracing::error!("Unexpected mpv shutdown");
+                        obj.imp().video.imp().shutdown();
+                        if obj.current_video().is_some() {
+                            obj.playback_failed();
                         }
-                        ListenEvent::PausedForCache(false) | ListenEvent::PlaybackRestart => {
-                            let was_seeking = obj.get_seeking();
-                            obj.update_seeking(false);
-                            if was_seeking {
-                                obj.handle_callback(BackType::Back);
-                            }
-                        }
-                        ListenEvent::Eof(value) => {
-                            obj.on_end_file(value);
-                        }
-                        ListenEvent::Error(value) => {
-                            obj.on_error(&value);
-                        }
-                        ListenEvent::Pause(value) => {
-                            obj.on_pause_update(value);
-                        }
-                        ListenEvent::CacheSpeed(value) => {
-                            obj.on_cache_speed_update(value);
-                        }
-                        ListenEvent::FileLoaded => {
-                            obj.on_file_loaded();
-                        }
-                        ListenEvent::TrackList(value) => {
-                            obj.set_audio_and_video_tracks_dropdown(value);
-                        }
-                        ListenEvent::Volume(value) => {
-                            obj.volume_cb(value);
-                        }
-                        ListenEvent::Speed(value) => {
-                            obj.speed_cb(value);
-                        }
-                        ListenEvent::Shutdown => {
-                            obj.on_shutdown();
-                        }
-                        ListenEvent::DemuxerCacheTime(value) => {
-                            obj.on_cache_time_update(value);
-                        }
-                        ListenEvent::TimePos(value) => {
-                            obj.scale_cb(value);
-                        }
-                        ListenEvent::ChapterList(value) => {
-                            obj.on_chapter_list(value);
-                        }
+                        break;
+                    }
+                    ListenEvent::DemuxerCacheTime(value) => {
+                        obj.on_cache_time_update(value);
+                    }
+                    ListenEvent::TimePos(value) => {
+                        obj.mpv().position.set(value);
+                        obj.scale_cb(value as i64);
+                    }
+                    ListenEvent::ChapterList(value) => {
+                        obj.on_chapter_list(value);
                     }
                 }
             }
+        })
+    }
+
+    pub(super) fn playback_failed(&self) {
+        self.on_stop_clicked();
+        self.toast(gettext(
+            "Video playback failed. Check the graphics driver and player settings.",
         ));
     }
 
-    fn on_shutdown(&self) {
-        close_on_error!(
-            self,
-            gettext("MPV has been shutdown, Application will exit.\nKangetsu can't restart MPV.",)
-        );
+    pub fn shutdown(&self) {
+        self.cancel_playback();
+        self.imp().video.imp().shutdown();
+    }
+
+    fn cancel_playback(&self) {
+        let imp = self.imp();
+        imp.generation.set(imp.generation.get().wrapping_add(1));
+        imp.queued_playback_direct_mode.take();
+        imp.fallback_context.take();
+        imp.retrying_playback.set(false);
+        imp.allow_fallback.set(false);
+        imp.suburl.take();
+        imp.back.take();
+        self.set_current_video(None::<TuItem>);
+        self.remove_timeout();
+        if let Some(timeout) = imp.timeout.take() {
+            timeout.remove();
+        }
     }
 
     fn on_cache_time_update(&self, value: i64) {
@@ -1055,11 +1102,12 @@ impl MPVPage {
     }
 
     fn on_end_file(&self, value: u32) {
+        let generation = self.imp().generation.get();
         spawn(glib::clone!(
             #[weak(rename_to = obj)]
             self,
             async move {
-                if value == 0 {
+                if value == 0 && obj.imp().generation.get() == generation {
                     match SETTINGS.mpv_action_after_video_end() {
                         0 => obj.on_next_video().await,
                         2 => obj.on_stop_clicked(),
@@ -1079,6 +1127,7 @@ impl MPVPage {
         }
 
         self.mark_stream_failed();
+        self.on_stop_clicked();
         self.toast(value);
     }
 
@@ -1267,32 +1316,29 @@ impl MPVPage {
     #[template_callback]
     fn on_stop_clicked(&self) {
         self.handle_callback(BackType::Stop);
-        self.remove_timeout();
+        self.cancel_playback();
         self.reset_skippable_segments();
-
-        let mpv = self.mpv();
-        mpv.pause(true);
-        mpv.stop();
-        mpv.event_thread_alive
-            .store(PAUSED, std::sync::atomic::Ordering::SeqCst);
-        let root = self.root();
-        let window = root
-            .and_downcast_ref::<crate::ui::widgets::window::Window>()
-            .unwrap();
+        self.update_seeking(false);
+        self.imp().menu_button.popdown();
+        self.mpv().pause(true);
+        self.mpv().stop();
+        let Some(window) = self.root().and_downcast::<Window>() else {
+            return;
+        };
         window.imp().stack.set_visible_child_name("main");
         window.allow_suspend();
         window.refresh_homepage_if_needed();
-
+        self.set_reveal_overlay(true);
+        let generation = self.imp().generation.get();
         spawn_g_timeout(glib::clone!(
             #[weak(rename_to = obj)]
             self,
             #[weak]
             window,
             async move {
-                if let Some(timeout) = obj.imp().timeout.take() {
-                    glib::source::SourceId::remove(timeout);
+                if obj.imp().generation.get() != generation {
+                    return;
                 }
-                obj.set_reveal_overlay(true);
                 window.update_item_page().await;
             }
         ));

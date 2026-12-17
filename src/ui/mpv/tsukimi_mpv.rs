@@ -1,47 +1,125 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
+    ffi::CString,
     sync::{
         Arc,
-        atomic::AtomicU32,
+        atomic::{AtomicBool, Ordering},
     },
-    thread::JoinHandle,
 };
 
+use flume::{Receiver, Sender};
+use gtk::glib::translate::FromGlib;
 use libmpv2::{
-    GetData,
-    Mpv,
-    SetData,
-    events::{
-        EventContext,
-        PropertyData,
-    },
+    Format, Mpv, SetData,
+    events::{Event, EventContext, PropertyData},
     mpv_node::MpvNode,
-    render::RenderContext,
 };
-use tracing::{
-    info,
-    warn,
-};
+use tracing::warn;
+use url::Url;
 
-#[derive(Debug)]
-pub struct MpvTrack {
-    pub id: i64,
-    pub title: String,
-    pub lang: String,
-    pub type_: String,
-}
+use super::options_matcher::{match_audio_channels, match_hwdec_interop, match_video_upscale};
+use crate::{client::error::UserFacingError, ui::models::SETTINGS};
 
+// GTK owns this facade. Only libmpv's thread-safe client handle crosses threads.
+#[derive(Default)]
 pub struct TsukimiMPV {
-    pub mpv: Arc<Mpv>,
-    pub ctx: RefCell<Option<RenderContext>>,
-    pub event_thread_alive: Arc<AtomicU32>,
-    pub event_handle: RefCell<Option<JoinHandle<()>>>,
+    worker: RefCell<Option<Worker>>,
+    pub position: Cell<f64>,
+    pub paused: Cell<bool>,
 }
 
-impl std::fmt::Debug for TsukimiMPV {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TsukimiMPV").finish()
+type Command = Box<dyn FnOnce(&Mpv, &Sender<ListenEvent>) + Send>;
+
+struct Worker {
+    // Drop our handle before disconnecting the queue. The worker owns the last
+    // reference, so mpv_terminate_destroy never runs in the GTK close handler.
+    mpv: Arc<Mpv>,
+    commands: Sender<Command>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.wake();
+    }
+}
+
+impl Worker {
+    fn wake(&self) {
+        // mpv_wakeup also interrupts the next wait if we raced its entry.
+        unsafe { libmpv2_sys::mpv_wakeup(self.mpv.ctx.as_ptr()) };
+    }
+
+    fn start(mpv: Mpv) -> anyhow::Result<(Self, Receiver<ListenEvent>)> {
+        let mut events = EventContext::new(mpv.ctx);
+        events
+            .disable_deprecated_events()
+            .map_err(|e| anyhow::anyhow!("mpv events: {e}"))?;
+        for (id, (name, format)) in [
+            ("duration", Format::Double),
+            ("pause", Format::Flag),
+            ("cache-speed", Format::Int64),
+            ("track-list", Format::Node),
+            ("paused-for-cache", Format::Flag),
+            ("demuxer-cache-time", Format::Int64),
+            ("time-pos", Format::Double),
+            ("volume", Format::Int64),
+            ("chapter-list", Format::Node),
+            ("speed", Format::Double),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            events
+                .observe_property(name, format, id as u64)
+                .map_err(|e| anyhow::anyhow!("mpv observe {name}: {e}"))?;
+        }
+        let (commands, rx) = flume::unbounded::<Command>();
+        let (tx, updates) = flume::unbounded();
+        let mpv = Arc::new(mpv);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker = Self {
+            mpv: mpv.clone(),
+            commands,
+            stopping: stopping.clone(),
+        };
+        std::thread::Builder::new()
+            .name("mpv client".into())
+            .spawn(move || {
+                // One FIFO and one interruptible wait, even when playback is idle.
+                // Never park a second time on an independent pause flag.
+                while !stopping.load(Ordering::Acquire) {
+                    if let Ok(command) = rx.try_recv() {
+                        command(&mpv, &tx);
+                        continue;
+                    }
+                    let event = events.wait_event(-1.0);
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let update = match event {
+                        Some(Ok(Event::Shutdown)) => {
+                            let _ = tx.send(ListenEvent::Shutdown);
+                            break;
+                        }
+                        Some(Ok(event)) => translate_event(event),
+                        Some(Err(e)) => Some(ListenEvent::Error(e.to_user_facing())),
+                        None => None,
+                    };
+                    if let Some(update) = update
+                        && tx.send(update).is_err()
+                    {
+                        break;
+                    }
+                }
+                // Discard queued work until GTK releases the renderer and handle.
+                while rx.recv().is_ok() {}
+                drop(events);
+                drop(mpv);
+            })?;
+        Ok((worker, updates))
     }
 }
 
@@ -52,43 +130,15 @@ pub enum TrackSelection {
 
 impl std::fmt::Display for TrackSelection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let str = match self {
-            TrackSelection::Track(id) => id.to_string(),
-            TrackSelection::None => "no".to_string(),
-        };
-        write!(f, "{str}")
+        match self {
+            Self::Track(id) => write!(f, "{id}"),
+            Self::None => f.write_str("no"),
+        }
     }
 }
 
-pub const PAUSED: u32 = 0;
-pub const ACTIVE: u32 = 1;
-pub const SHUTDOWN: u32 = 2;
-
-impl Default for TsukimiMPV {
-    fn default() -> Self {
-        unsafe {
-            use libc::{
-                LC_NUMERIC,
-                setlocale,
-            };
-            setlocale(LC_NUMERIC, c"C".as_ptr() as *const _);
-        }
-
-        #[cfg(target_os = "macos")]
-        let library = unsafe { libloading::os::unix::Library::new("libepoxy.0.dylib") }.unwrap();
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let library = unsafe { libloading::os::unix::Library::new("libepoxy.so.0") }.unwrap();
-        #[cfg(windows)]
-        let library = libloading::os::windows::Library::open_already_loaded("libepoxy-0.dll")
-            .or_else(|_| libloading::os::windows::Library::open_already_loaded("epoxy-0.dll"))
-            .unwrap();
-
-        epoxy::load_with(|name| {
-            unsafe { library.get::<_>(name.as_bytes()) }
-                .map(|symbol| *symbol)
-                .unwrap_or(std::ptr::null())
-        });
-
+impl TsukimiMPV {
+    pub fn start(&self) -> anyhow::Result<Receiver<ListenEvent>> {
         let mpv = Mpv::with_initializer(|init| {
             if SETTINGS.mpv_config() {
                 init.set_property("config", true)?;
@@ -115,7 +165,7 @@ impl Default for TsukimiMPV {
                 }
                 1 => init.set_property("vo", "gpu-next")?,
                 2 => init.set_property("vo", "dmabuf-wayland")?,
-                _ => unreachable!(),
+                _ => return Err(libmpv2::Error::Raw(libmpv2::mpv_error::InvalidParameter)),
             }
             init.set_property(
                 "demuxer-max-bytes",
@@ -141,9 +191,8 @@ impl Default for TsukimiMPV {
                 let url =
                     Url::parse(&uri).map_or_else(|_| format!("http://{uri}"), |_| uri.to_string());
                 init.set_property("http-proxy", url)?;
-            };
+            }
             match SETTINGS.mpv_audio_preferred_lang() {
-                0 => init.set_property("alang", "")?,
                 1 => init.set_property("alang", "eng")?,
                 2 => init.set_property("alang", "chs")?,
                 3 => init.set_property("alang", "jpn")?,
@@ -152,86 +201,38 @@ impl Default for TsukimiMPV {
                 6 => init.set_property("alang", "nob")?,
                 7 => init.set_property("alang", "por")?,
                 8 => init.set_property("alang", "fre")?,
-                _ => unreachable!(),
+                _ => init.set_property("alang", "")?,
             }
             Ok(())
         })
-        .expect("Failed to create mpv instance");
-
-        Self {
-            mpv: Arc::new(mpv),
-            ctx: RefCell::new(None),
-            event_thread_alive: Arc::new(AtomicU32::new(PAUSED)),
-            event_handle: RefCell::new(None),
-        }
+        .map_err(|e| anyhow::anyhow!("mpv initialization: {e}"))?;
+        let (worker, updates) = Worker::start(mpv)?;
+        self.worker.replace(Some(worker));
+        Ok(updates)
     }
-}
 
-use flume::{
-    Receiver,
-    Sender,
-    unbounded,
-};
-use libmpv2::events::Event;
-use once_cell::sync::Lazy;
+    pub fn with_handle<T>(&self, f: impl FnOnce(&Mpv) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let worker = self.worker.borrow();
+        let worker = worker
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("mpv unavailable"))?;
+        f(&worker.mpv)
+    }
 
-pub struct RenderUpdate {
-    pub tx: Sender<bool>,
-    pub rx: Receiver<bool>,
-}
+    pub fn shutdown(&self) {
+        self.worker.take();
+    }
 
-// Give render update a unique channel
-pub static RENDER_UPDATE: Lazy<RenderUpdate> = Lazy::new(|| {
-    let (tx, rx) = unbounded::<bool>();
-
-    RenderUpdate { tx, rx }
-});
-
-pub struct MPVEventChannel {
-    pub tx: Sender<ListenEvent>,
-    pub rx: Receiver<ListenEvent>,
-}
-
-pub enum ListenEvent {
-    Seek,
-    PlaybackRestart,
-    Eof(u32),
-    FileLoaded,
-    Duration(f64),
-    Pause(bool),
-    CacheSpeed(i64),
-    Error(String),
-    TrackList(MpvTracks),
-    Volume(i64),
-    Speed(f64),
-    Shutdown,
-    DemuxerCacheTime(i64),
-    TimePos(i64),
-    PausedForCache(bool),
-    ChapterList(ChapterList),
-}
-
-pub static MPV_EVENT_CHANNEL: Lazy<MPVEventChannel> = Lazy::new(|| {
-    let (tx, rx) = unbounded::<ListenEvent>();
-
-    MPVEventChannel { tx, rx }
-});
-
-impl TsukimiMPV {
     pub fn set_position(&self, value: f64) {
         self.set_property("time-pos", value);
     }
 
-    pub fn set_percent_position(&self, value: f64) {
-        self.set_property("percent-pos", value);
-    }
-
     pub fn position(&self) -> f64 {
-        self.get_property("time-pos").unwrap_or(0.0)
+        self.position.get()
     }
 
     pub fn paused(&self) -> bool {
-        self.get_property("pause").unwrap_or(true)
+        self.paused.get()
     }
 
     pub fn pause(&self, pause: bool) {
@@ -283,17 +284,13 @@ impl TsukimiMPV {
     }
 
     pub fn press_key(&self, key: u32, state: gtk::gdk::ModifierType) {
-        let keystr = get_full_keystr(key, state);
-        if let Some(keystr) = keystr {
-            info!("MPV Catch Key pressed: {}", keystr);
+        if let Some(keystr) = get_full_keystr(key, state) {
             self.command("keypress", &[&keystr]);
         }
     }
 
     pub fn release_key(&self, key: u32, state: gtk::gdk::ModifierType) {
-        let keystr = get_full_keystr(key, state);
-        if let Some(keystr) = keystr {
-            info!("MPV Catch Key released: {}", keystr);
+        if let Some(keystr) = get_full_keystr(key, state) {
             self.command("keyup", &[&keystr]);
         }
     }
@@ -314,236 +311,145 @@ impl TsukimiMPV {
     where
         V: SetData + Send + 'static,
     {
-        let mpv = Arc::clone(&self.mpv);
-        let property = property.to_string();
-        spawn_tokio_without_await(async move {
-            mpv.set_property(&property, value)
-                .map_err(|e| warn!("MPV set property Error: {}, Property: {}", e, property))
-                .ok();
+        let property = property.to_owned();
+        self.enqueue(move |mpv, _| {
+            if let Err(e) = mpv.set_property(&property, value) {
+                warn!("mpv set {property}: {e}");
+            }
         });
     }
 
-    fn get_property<V>(&self, property: &str) -> Option<V>
-    where
-        V: GetData,
-    {
-        let mpv = Arc::clone(&self.mpv);
-        mpv.get_property(property).ok()
-    }
-
-    fn command(&self, cmd: &str, args: &[&str]) {
-        let mpv = Arc::clone(&self.mpv);
-        let cmd = cmd.to_string();
-        let args = args.iter().map(|&arg| arg.to_string()).collect::<Vec<_>>();
-        spawn_tokio_without_await(async move {
-            let args_ref: Vec<&str> = args.iter().map(|arg| arg.as_str()).collect();
-            mpv.command(&cmd, &args_ref)
-                .map_err(|e| warn!("MPV command Error: {}, Command: {}", e, cmd))
-                .ok();
-        });
-    }
-
-    pub fn get_track_id(&self, type_: &str) -> i64 {
-        let Some(track) = self.get_property::<String>(type_) else {
-            return 0;
-        };
-        track.parse().unwrap_or(0)
-    }
-
-    pub fn process_events(&self) {
-        let mpv = Arc::clone(&self.mpv);
-        let mut event_context = EventContext::new(mpv.ctx);
-        event_context
-            .disable_deprecated_events()
-            .expect("failed to disable deprecated events.");
-        event_context
-            .observe_property("duration", libmpv2::Format::Double, 0)
-            .unwrap();
-        event_context
-            .observe_property("pause", libmpv2::Format::Flag, 1)
-            .unwrap();
-        event_context
-            .observe_property("cache-speed", libmpv2::Format::Int64, 2)
-            .unwrap();
-        event_context
-            .observe_property("track-list", libmpv2::Format::Node, 3)
-            .unwrap();
-        event_context
-            .observe_property("paused-for-cache", libmpv2::Format::Flag, 4)
-            .unwrap();
-        event_context
-            .observe_property("demuxer-cache-time", libmpv2::Format::Int64, 5)
-            .unwrap();
-        event_context
-            .observe_property("time-pos", libmpv2::Format::Int64, 6)
-            .unwrap();
-        event_context
-            .observe_property("volume", libmpv2::Format::Int64, 7)
-            .unwrap();
-        event_context
-            .observe_property("chapter-list", libmpv2::Format::Node, 8)
-            .unwrap();
-        let event_thread_alive = self.event_thread_alive.to_owned();
-        let handle = std::thread::Builder::new()
-            .name("mpv event loop".into())
-            .spawn(move || {
-                loop {
-                    let state = event_thread_alive.load(std::sync::atomic::Ordering::SeqCst);
-                    match state {
-                        SHUTDOWN => break,
-                        PAUSED => atomic_wait::wait(&event_thread_alive, PAUSED),
-                        _ => (),
-                    }
-
-                    match event_context.wait_event(1000.0) {
-                        Some(Ok(event)) => match event {
-                            Event::PropertyChange { name, change, .. } => match name {
-                                "duration" => {
-                                    if let PropertyData::Double(dur) = change {
-                                        let _ =
-                                            MPV_EVENT_CHANNEL.tx.send(ListenEvent::Duration(dur));
-                                    }
-                                }
-                                "pause" => {
-                                    if let PropertyData::Flag(pause) = change {
-                                        let _ =
-                                            MPV_EVENT_CHANNEL.tx.send(ListenEvent::Pause(pause));
-                                    }
-                                }
-                                "cache-speed" => {
-                                    if let PropertyData::Int64(speed) = change {
-                                        let _ = MPV_EVENT_CHANNEL
-                                            .tx
-                                            .send(ListenEvent::CacheSpeed(speed));
-                                    }
-                                }
-                                "track-list" => {
-                                    if let PropertyData::Node(node) = change {
-                                        let _ = MPV_EVENT_CHANNEL
-                                            .tx
-                                            .send(ListenEvent::TrackList(node_to_tracks(node)));
-                                    }
-                                }
-                                "chapter-list" => {
-                                    if let PropertyData::Node(node) = change {
-                                        let _ = MPV_EVENT_CHANNEL.tx.send(
-                                            ListenEvent::ChapterList(node_to_chapter_list(node)),
-                                        );
-                                    }
-                                }
-                                "volume" => {
-                                    if let PropertyData::Int64(volume) = change {
-                                        let _ =
-                                            MPV_EVENT_CHANNEL.tx.send(ListenEvent::Volume(volume));
-                                    }
-                                }
-                                "speed" => {
-                                    if let PropertyData::Double(speed) = change {
-                                        let _ =
-                                            MPV_EVENT_CHANNEL.tx.send(ListenEvent::Speed(speed));
-                                    }
-                                }
-                                "demuxer-cache-time" => {
-                                    if let PropertyData::Int64(time) = change {
-                                        let _ = MPV_EVENT_CHANNEL
-                                            .tx
-                                            .send(ListenEvent::DemuxerCacheTime(time));
-                                    }
-                                }
-                                "time-pos" => {
-                                    if let PropertyData::Int64(time) = change {
-                                        let _ =
-                                            MPV_EVENT_CHANNEL.tx.send(ListenEvent::TimePos(time));
-                                    }
-                                }
-                                "paused-for-cache" => {
-                                    if let PropertyData::Flag(pause) = change {
-                                        let seeking =
-                                            mpv.get_property::<bool>("seeking").unwrap_or(false);
-                                        let _ = MPV_EVENT_CHANNEL
-                                            .tx
-                                            .send(ListenEvent::PausedForCache(pause || seeking));
-                                    }
-                                }
-                                _ => {}
-                            },
-                            Event::Seek { .. } => {
-                                let _ = MPV_EVENT_CHANNEL.tx.send(ListenEvent::Seek);
-                            }
-                            Event::PlaybackRestart { .. } => {
-                                let _ = MPV_EVENT_CHANNEL.tx.send(ListenEvent::PlaybackRestart);
-                            }
-                            Event::EndFile(r) => {
-                                let _ = MPV_EVENT_CHANNEL.tx.send(ListenEvent::Eof(r));
-                            }
-                            Event::FileLoaded => {
-                                let _ = MPV_EVENT_CHANNEL.tx.send(ListenEvent::FileLoaded);
-                            }
-                            Event::Shutdown => {
-                                let _ = MPV_EVENT_CHANNEL.tx.send(ListenEvent::Shutdown);
-                            }
-                            _ => {}
-                        },
-                        Some(Err(e)) => {
-                            let _ = MPV_EVENT_CHANNEL
-                                .tx
-                                .send(ListenEvent::Error(e.to_user_facing()));
-                        }
-                        None => {}
-                    };
-                }
-            })
-            .expect("Failed to spawn mpv event loop");
-        self.event_handle.replace(Some(handle));
-    }
-
-    pub fn shutdown_event_thread(&self) {
-        self.event_thread_alive
-            .store(SHUTDOWN, std::sync::atomic::Ordering::SeqCst);
-        if let Some(handle) = self.event_handle.borrow_mut().take() {
-            let _ = handle.join();
+    fn enqueue(&self, command: impl FnOnce(&Mpv, &Sender<ListenEvent>) + Send + 'static) {
+        if let Some(worker) = self.worker.borrow().as_ref()
+            && worker.commands.send(Box::new(command)).is_ok()
+        {
+            worker.wake();
         }
+    }
+
+    fn command(&self, cmd: &'static str, args: &[&str]) {
+        // Use argv to keep server-provided URLs out of mpv's command language.
+        let args = std::iter::once(cmd)
+            .chain(args.iter().copied())
+            .map(CString::new)
+            .collect::<Result<Vec<_>, _>>();
+        self.enqueue(move |mpv, tx| {
+            let result = match args {
+                Ok(args) => {
+                    let mut argv: Vec<_> = args
+                        .iter()
+                        .map(|s| s.as_ptr())
+                        .chain(std::iter::once(std::ptr::null()))
+                        .collect();
+                    // mpv_command borrows this null-terminated array for the call.
+                    unsafe { libmpv2_sys::mpv_command(mpv.ctx.as_ptr(), argv.as_mut_ptr()) }
+                }
+                Err(_) => libmpv2::mpv_error::InvalidParameter,
+            };
+            if result < 0 {
+                warn!("mpv command {cmd}: {result}");
+                if cmd == "loadfile" {
+                    let _ = tx.send(ListenEvent::Error(
+                        libmpv2::Error::Raw(result).to_user_facing(),
+                    ));
+                }
+            }
+        });
     }
 }
 
-unsafe impl Send for TsukimiMPV {}
-unsafe impl Sync for TsukimiMPV {}
+pub enum ListenEvent {
+    Seek,
+    PlaybackRestart,
+    Eof(u32),
+    FileLoaded,
+    Duration(f64),
+    Pause(bool),
+    CacheSpeed(i64),
+    Error(String),
+    TrackList(MpvTracks),
+    Volume(i64),
+    Speed(f64),
+    Shutdown,
+    DemuxerCacheTime(i64),
+    TimePos(f64),
+    PausedForCache(bool),
+    ChapterList(ChapterList),
+}
+
+fn translate_event(event: Event<'_>) -> Option<ListenEvent> {
+    use PropertyData::{Double, Flag, Int64, Node};
+    Some(match event {
+        Event::PropertyChange { name, change, .. } => match (name, change) {
+            ("duration", Double(v)) => ListenEvent::Duration(v),
+            ("pause", Flag(v)) => ListenEvent::Pause(v),
+            ("cache-speed", Int64(v)) => ListenEvent::CacheSpeed(v),
+            ("track-list", Node(v)) => ListenEvent::TrackList(node_to_tracks(v)),
+            ("chapter-list", Node(v)) => ListenEvent::ChapterList(node_to_chapter_list(v)),
+            ("volume", Int64(v)) => ListenEvent::Volume(v),
+            ("speed", Double(v)) => ListenEvent::Speed(v),
+            ("demuxer-cache-time", Int64(v)) => ListenEvent::DemuxerCacheTime(v),
+            ("time-pos", Double(v)) => ListenEvent::TimePos(v),
+            ("paused-for-cache", Flag(v)) => ListenEvent::PausedForCache(v),
+            _ => return None,
+        },
+        Event::Seek => ListenEvent::Seek,
+        Event::PlaybackRestart => ListenEvent::PlaybackRestart,
+        Event::EndFile(reason) => ListenEvent::Eof(reason),
+        Event::FileLoaded => ListenEvent::FileLoaded,
+        _ => return None,
+    })
+}
+
+#[derive(Debug)]
+pub struct MpvTrack {
+    pub id: i64,
+    pub title: String,
+    pub lang: String,
+    pub selected: bool,
+}
 
 pub struct MpvTracks {
     pub audio_tracks: Vec<MpvTrack>,
     pub sub_tracks: Vec<MpvTrack>,
 }
 
+fn entries(node: MpvNode) -> impl Iterator<Item = HashMap<String, MpvNode>> {
+    node.array()
+        .into_iter()
+        .flatten()
+        .filter_map(MpvNode::map)
+        .map(Iterator::collect)
+}
+
 fn node_to_tracks(node: MpvNode) -> MpvTracks {
     let mut audio_tracks = Vec::new();
     let mut sub_tracks = Vec::new();
-    let array = node.array().unwrap();
-    for node in array {
-        let range = node.map().unwrap().collect::<HashMap<_, _>>();
-        let id = range.get("id").unwrap().i64().unwrap();
-        let title = range
-            .get("title")
-            .and_then(|v| v.str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        let lang = range
-            .get("lang")
-            .and_then(|v| v.str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        let type_ = range.get("type").unwrap().str().unwrap().to_string();
+    for range in entries(node) {
+        let Some(id) = range.get("id").and_then(MpvNode::i64) else {
+            continue;
+        };
         let track = MpvTrack {
             id,
-            title,
-            lang,
-            type_,
+            title: range
+                .get("title")
+                .and_then(MpvNode::str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            lang: range
+                .get("lang")
+                .and_then(MpvNode::str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            selected: range
+                .get("selected")
+                .and_then(MpvNode::bool)
+                .unwrap_or(false),
         };
-        if track.type_ == "audio" {
-            audio_tracks.push(track);
-        } else if track.type_ == "sub" {
-            sub_tracks.push(track);
+        match range.get("type").and_then(MpvNode::str) {
+            Some("audio") => audio_tracks.push(track),
+            Some("sub") => sub_tracks.push(track),
+            _ => {}
         }
     }
     MpvTracks {
@@ -570,15 +476,15 @@ pub struct Chapter {
 
 fn node_to_chapter_list(node: MpvNode) -> ChapterList {
     let mut chapters = Vec::new();
-    let array = node.array().unwrap();
-    for node in array {
-        let range = node.map().unwrap().collect::<HashMap<_, _>>();
+    for range in entries(node) {
+        let Some(time) = range.get("time").and_then(MpvNode::f64) else {
+            continue;
+        };
         let title = range
             .get("title")
-            .and_then(|v| v.str())
+            .and_then(MpvNode::str)
             .unwrap_or("unknown")
-            .to_string();
-        let time = range.get("time").unwrap().f64().unwrap();
+            .to_owned();
         chapters.push(Chapter { title, time });
     }
     ChapterList(chapters)
@@ -628,20 +534,6 @@ fn get_modstr(state: gtk::gdk::ModifierType) -> String {
 
     result
 }
-
-use gtk::glib::translate::FromGlib;
-use url::Url;
-
-use super::options_matcher::{
-    match_audio_channels,
-    match_hwdec_interop,
-    match_video_upscale,
-};
-use crate::{
-    client::error::UserFacingError,
-    ui::models::SETTINGS,
-    utils::spawn_tokio_without_await,
-};
 
 const KEYSTRING_MAP: &[(&str, &str)] = &[
     ("PGUP", "Page_Up"),
@@ -704,4 +596,73 @@ fn keyval_to_keystr(keyval: u32) -> Option<String> {
         .find(|(_, keyval_str)| **keyval_str == key_name)
         .map(|(keystr, _)| keystr.to_string())
         .or(Some(key_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn player() -> (TsukimiMPV, Receiver<ListenEvent>) {
+        let mpv = Mpv::with_initializer(|init| {
+            init.set_property("config", false)?;
+            init.set_property("vo", "null")?;
+            init.set_property("ao", "null")
+        })
+        .unwrap();
+        let (worker, updates) = Worker::start(mpv).unwrap();
+        let player = TsukimiMPV::default();
+        player.worker.replace(Some(worker));
+        (player, updates)
+    }
+
+    fn assert_closed(events: Receiver<ListenEvent>) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while events.recv_deadline(deadline).is_ok() {}
+        assert!(events.is_disconnected(), "mpv worker did not exit");
+    }
+
+    #[test]
+    fn ordered_commands_and_idle_shutdown() {
+        let (player, events) = player();
+        let (tx, rx) = flume::unbounded();
+        for i in 1..=32 {
+            player.set_volume(i);
+            let tx = tx.clone();
+            player.enqueue(move |mpv, _| {
+                tx.send(mpv.get_property::<i64>("volume").unwrap()).unwrap();
+            });
+        }
+        for i in 1..=32 {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), i);
+        }
+        player.shutdown();
+        player.shutdown();
+        assert_closed(events);
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_for_command_or_execute_pending_work() {
+        let (player, events) = player();
+        let (entered, started) = flume::bounded(1);
+        let (release, wait) = flume::bounded(1);
+        player.enqueue(move |_, _| {
+            entered.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        });
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (sent, pending) = flume::bounded(1);
+        player.enqueue(move |_, _| sent.send(()).unwrap());
+        player.shutdown();
+        release.send(()).unwrap();
+        assert_closed(events);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn unavailable_metadata_is_empty() {
+        let tracks = node_to_tracks(MpvNode::None);
+        assert!(tracks.audio_tracks.is_empty() && tracks.sub_tracks.is_empty());
+        assert!(node_to_chapter_list(MpvNode::None).0.is_empty());
+    }
 }
