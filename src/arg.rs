@@ -35,8 +35,7 @@ pub struct Args {
     #[clap(long, short)]
     gsk_renderer: Option<String>,
 
-    /// XDG_CACHE_HOME. If not set, it will be set to %LOCALAPPDATA% on *Windows*. Never set on
-    /// *Linux*.
+    /// Override the Windows cache directory (default %LOCALAPPDATA%\Kangetsu\cache).
     #[clap(long)]
     xdg_cache_home: Option<String>,
 }
@@ -124,15 +123,16 @@ impl Args {
 
     #[cfg(target_os = "windows")]
     fn init_config_dirs(&self) {
-        if let Some(xdg_cache_home) = self.xdg_cache_home.as_deref() {
-            info!("Windows: Setting XDG_CACHE_HOME to {}", xdg_cache_home);
-            unsafe { std::env::set_var("XDG_CACHE_HOME", xdg_cache_home) };
-        }
-
-        if std::env::var("XDG_CACHE_HOME").is_err() {
-            info!("Windows: Falling back to default XDG_CACHE_HOME: %LOCALAPPDATA%");
-            let config_local_dir = dirs::config_local_dir().expect("Failed to get %LOCALAPPDATA%");
-            unsafe { std::env::set_var("XDG_CACHE_HOME", config_local_dir) };
+        let root = dirs::config_local_dir()
+            .expect("Failed to get %LOCALAPPDATA%")
+            .join(crate::CLIENT_ID);
+        let cache = self.xdg_cache_home.as_ref().map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("cache"));
+        // Configure GLib before it caches the paths or starts worker threads.
+        unsafe {
+            env::set_var("XDG_CACHE_HOME", cache);
+            env::set_var("XDG_CONFIG_HOME", root.join("config"));
+            env::set_var("GSETTINGS_BACKEND", "keyfile");
         }
     }
 

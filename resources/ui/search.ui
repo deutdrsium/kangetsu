@@ -6,7 +6,7 @@
     </item>
   </menu>
   <template parent="AdwNavigationPage" class="SearchPage">
-    <property name="title">Tsukimi</property>
+    <property name="title">Kangetsu</property>
     <child>
       <object class="AdwToolbarView">
         <child>

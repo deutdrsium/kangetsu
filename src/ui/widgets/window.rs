@@ -1032,7 +1032,7 @@ impl Window {
 
             let alert_dialog = adw::AlertDialog::builder()
                 .heading(gettext("Windows Alert"))
-                .body(gettext("It seems you're using Tsukimi on Windows. Please note that GTK used by this application is designed for Linux, and no functionality is guaranteed to work on Windows, including but not limited to video rendering, audio playback, network connections, and external links. Additionally, there are known issues that cannot be fixed, such as black borders, image rendering, font rendering, DPI scaling, video rendering, GL renderer, fullscreen mode, HDR, and locale detection. \nIf you wish to open an issue, please ensure that it is related to this software and not an upstream issue. Choose the appropriate issue template and fill in all required fields without any omissions."))
+                .body(gettext("It seems you're using Kangetsu on Windows. Please note that GTK used by this application is designed for Linux, and no functionality is guaranteed to work on Windows, including but not limited to video rendering, audio playback, network connections, and external links. Additionally, there are known issues that cannot be fixed, such as black borders, image rendering, font rendering, DPI scaling, video rendering, GL renderer, fullscreen mode, HDR, and locale detection. \nIf you wish to open an issue, please ensure that it is related to this software and not an upstream issue. Choose the appropriate issue template and fill in all required fields without any omissions."))
                 .build();
             alert_dialog.add_response("close", &gettext("Close"));
             alert_dialog.present(Some(self));
@@ -1051,13 +1051,13 @@ impl Window {
         let about_action = gtk::gio::ActionEntry::builder("about")
             .activate(|window, _, _| {
                 let about = adw::AboutDialog::builder()
-                    .application_name("Tsukimi")
+                    .application_name(crate::CLIENT_ID)
                     .version(crate::config::version())
                     .comments("A simple third-party Jellyfin client.")
                     // TRANSLATORS: 'Name <email@domain.com>' or 'Name https://website.example'
                     .translator_credits(gettext("translator-credits"))
-                    .website("https://github.com/tsukinaha/tsukimi")
-                    .application_icon("moe.tsuna.tsukimi")
+                    .website("https://github.com/deutdrsium/kangetsu")
+                    .application_icon(crate::APP_ID)
                     .license_type(gtk::License::Gpl30)
                     .build();
                 about.set_debug_info(&format!(
