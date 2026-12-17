@@ -1,3 +1,32 @@
+--- a/gdk/gdkvulkancontext.c
++++ b/gdk/gdkvulkancontext.c
+@@ -733,13 +733,20 @@
+   GdkVulkanContextFrame *vframe;
+ 
+-  if (present->vk_swapchain == VK_NULL_HANDLE)
++  /* Without swapchain maintenance, image reacquisition or a device wait
++   * releases the swapchain reference before the frame is retired. Always
++   * detach that frame and its completion source before reusing this slot. */
++  if (present->frame == NULL)
+     return;
+ 
+-  GDK_VK_CHECK (vkResetFences, gdk_vulkan_context_get_device (self),
+-                               1,
+-                               &present->vk_fence);
++  if (present->vk_swapchain != VK_NULL_HANDLE)
++    {
++      if (present->vk_fence != VK_NULL_HANDLE)
++        GDK_VK_CHECK (vkResetFences, gdk_vulkan_context_get_device (self),
++                                     1,
++                                     &present->vk_fence);
+ 
+-  gdk_vulkan_context_unref_swapchain (self, present->vk_swapchain);
+-  present->vk_swapchain = VK_NULL_HANDLE;
++      gdk_vulkan_context_unref_swapchain (self, present->vk_swapchain);
++      present->vk_swapchain = VK_NULL_HANDLE;
++    }
+ 
+   vframe = present->frame;
 --- a/gdk/win32/gdksurface-win32.c
 +++ b/gdk/win32/gdksurface-win32.c
 @@ -156,5 +156,12 @@
