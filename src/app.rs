@@ -50,6 +50,9 @@ mod imp {
             #[cfg(windows)]
             if std::env::var_os("KANGETSU_DPI_LOG").is_some() {
                 window.connect_map(|window| {
+                    if let Some(renderer) = window.renderer() {
+                        tracing::info!("Active GSK renderer={}", renderer.type_().name());
+                    }
                     if let Some(surface) = window.surface() {
                         log_dpi(&surface);
                         surface.connect_scale_notify(log_dpi);

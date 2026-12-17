@@ -13,8 +13,10 @@ pub const MAX_SCALE: f32 = 1.10;
 const ANIMATION_DURATION: u32 = 250;
 const CORNER_RADIUS: f32 = 10.0;
 /// Maximum tilt angle (degrees) for the parallax effect.
+#[cfg(not(windows))]
 const MAX_TILT_ANGLE: f32 = 15.0;
 /// Perspective depth (pixels) for the 3D projection.
+#[cfg(not(windows))]
 const PERSPECTIVE_DEPTH: f32 = 800.0;
 
 mod imp {
@@ -173,6 +175,8 @@ mod imp {
             // artifacts (black horizontal line, flickering) that appear when
             // individual render nodes are each transformed independently in 3-D.
             // 0.9999 is visually indistinguishable from 1.0.
+            // Windows uses a 2-D transform and can draw the subtree directly.
+            #[cfg(not(windows))]
             child_snapshot.push_opacity(0.9999);
 
             self.call_underlay(&child_snapshot);
@@ -217,6 +221,7 @@ mod imp {
                 child_snapshot.pop();
             }
 
+            #[cfg(not(windows))]
             child_snapshot.pop(); // closes push_opacity
 
             let Some(node) = child_snapshot.to_node() else {

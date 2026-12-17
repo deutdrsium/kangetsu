@@ -439,7 +439,10 @@ impl PictureLoader {
         rayon::spawn(move || {
             let decoded = Self::decode_bytes(bytes, animated);
             drop(decode_permit);
-            glib::idle_add_once(move || {
+            // A full window of animated placeholders can keep the frame clock
+            // busier than DEFAULT_IDLE indefinitely. Deliver completed decodes
+            // at normal priority so the placeholders can stop animating.
+            glib::MainContext::default().spawn(async move {
                 let weak_self = weak_self.into_weak_ref();
                 let Some(obj) = weak_self.upgrade() else {
                     return;
