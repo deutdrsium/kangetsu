@@ -1,66 +1,28 @@
 use glib::Object;
-use gtk::{
-    gio,
-    glib,
-    subclass::prelude::*,
-};
+use gtk::{gio, glib, subclass::prelude::*};
 use libmpv2::SetData;
-use tracing::info;
 
-use super::tsukimi_mpv::{
-    ACTIVE,
-    TrackSelection,
-};
-use crate::{
-    client::jellyfin_client::JELLYFIN_CLIENT,
-    utils::spawn,
-};
+use super::tsukimi_mpv::TrackSelection;
 
 mod imp {
-    use std::{cell::Cell, ffi::c_void};
+    use std::cell::{Cell, RefCell};
 
-    #[cfg(target_os = "linux")]
-    use gdk_wayland::{
-        WaylandDisplay,
-        wayland_client::Proxy,
-    };
+    use anyhow::{Context, Result, ensure};
+    use gtk::{gdk::GLContext, glib, prelude::*, subclass::prelude::*};
 
-    #[cfg(target_os = "linux")]
-    use gdk_x11::X11Display;
-
-    use gettextrs::gettext;
-    use glow::HasContext;
-    use gtk::{
-        gdk::{
-            Display,
-            GLContext,
-        },
-        glib,
-        prelude::*,
-        subclass::prelude::*,
-    };
-    use libmpv2::render::{
-        OpenGLInitParams,
-        RenderContext,
-        RenderParam,
-        RenderParamApiType,
-    };
-    use once_cell::sync::OnceCell;
-
-    use crate::{
-        close_on_error,
-        ui::mpv::tsukimi_mpv::{
-            RENDER_UPDATE,
-            TsukimiMPV,
-        },
+    use crate::ui::mpv::{
+        page::MPVPage,
+        renderer::{Gl, Renderer},
+        tsukimi_mpv::TsukimiMPV,
     };
 
     #[derive(Default)]
     pub struct MPVGLArea {
-        pub mpv: TsukimiMPV,
-
-        pub ctx: OnceCell<glow::Context>,
+        renderer: RefCell<Option<Renderer>>,
+        mpv: TsukimiMPV,
         buffer_size: Cell<(i32, i32)>,
+        events: RefCell<Option<glib::JoinHandle<()>>>,
+        failed: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -71,45 +33,15 @@ mod imp {
     }
 
     impl ObjectImpl for MPVGLArea {
-        fn constructed(&self) {
-            self.parent_constructed();
-        }
-
         fn dispose(&self) {
-            self.mpv().shutdown_event_thread();
+            self.shutdown();
         }
     }
 
     impl WidgetImpl for MPVGLArea {
-        fn realize(&self) {
-            self.parent_realize();
-            let obj = self.obj();
-
-            if obj.error().is_some() {
-                close_on_error!(obj, gettext("Failed to realize GLArea"));
-                return;
-            }
-
-            obj.make_current();
-            let Some(gl_context) = obj.context() else {
-                close_on_error!(obj, gettext("Failed to get GLContext"));
-                return;
-            };
-
-            self.setup_mpv(gl_context, obj.display());
-
-            glib::spawn_future_local(glib::clone!(
-                #[weak]
-                obj,
-                async move {
-                    while RENDER_UPDATE.rx.recv_async().await.is_ok() {
-                        obj.queue_render();
-                    }
-                }
-            ));
-        }
-
         fn unrealize(&self) {
+            self.shutdown();
+            self.buffer_size.set((0, 0));
             self.parent_unrealize();
         }
     }
@@ -121,28 +53,49 @@ mod imp {
             self.buffer_size.set((width, height));
 
             #[cfg(windows)]
-            if std::env::var_os("KANGETSU_DPI_LOG").is_some() {
-                let mut viewport = [0; 4];
-                // GLArea makes its context current before emitting resize.
-                unsafe { self.glow_cxt().get_parameter_i32_slice(glow::VIEWPORT, &mut viewport) };
+            if std::env::var_os("KANGETSU_DPI_LOG").is_some()
+                && let Some(renderer) = self.renderer.borrow().as_ref()
+            {
                 tracing::info!(
-                    "GLArea logical={}x{} buffer={width}x{height} viewport={viewport:?}",
-                    self.obj().width(), self.obj().height(),
+                    "GLArea logical={}x{} buffer={width}x{height} viewport={:?}",
+                    self.obj().width(),
+                    self.obj().height(),
+                    renderer.gl.viewport(),
                 );
             }
         }
 
-        fn render(&self, _context: &GLContext) -> glib::Propagation {
-            let binding = self.mpv().ctx.borrow();
-            let Some(ctx) = binding.as_ref() else {
-                return glib::Propagation::Stop;
-            };
-
+        fn render(&self, context: &GLContext) -> glib::Propagation {
             let (width, height) = self.buffer_size.get();
-
-            unsafe {
-                let fbo = self.glow_cxt().get_parameter_i32(glow::FRAMEBUFFER_BINDING);
-                ctx.render::<GLContext>(fbo, width, height, true).unwrap();
+            if width <= 0 || height <= 0 || self.failed.get() {
+                return glib::Propagation::Stop;
+            }
+            if let Some(renderer) = self.renderer.borrow().as_ref() {
+                let result = if GLContext::current().as_ref() == Some(context) {
+                    renderer.render(width, height)
+                } else {
+                    Err(anyhow::anyhow!("GLArea context is no longer current"))
+                };
+                if let Err(error) = result {
+                    tracing::error!("Playback render api={:?}: {error}", context.api());
+                    self.failed.set(true);
+                    // Changing the stack or freeing the renderer during snapshot
+                    // would re-enter GTK with the renderer still borrowed.
+                    let weak = self.obj().downgrade();
+                    glib::idle_add_local_once(move || {
+                        if let Some(area) = weak.upgrade()
+                            && area.imp().failed.get()
+                        {
+                            area.imp().shutdown();
+                            if let Some(page) = area
+                                .ancestor(MPVPage::static_type())
+                                .and_downcast::<MPVPage>()
+                            {
+                                page.playback_failed();
+                            }
+                        }
+                    });
+                }
             }
             glib::Propagation::Stop
         }
@@ -153,55 +106,55 @@ mod imp {
             &self.mpv
         }
 
-        fn setup_mpv(&self, gl_context: GLContext, display: Display) {
-            let mut render_params = vec![
-                RenderParam::ApiType(RenderParamApiType::OpenGl),
-                RenderParam::InitParams(OpenGLInitParams {
-                    get_proc_address,
-                    ctx: gl_context,
-                }),
-            ];
-
-            // MPV render params to enable hardware decoding on X11 and Wayland
-            // displays.
-            //
-            // https://github.com/mpv-player/mpv/blob/86e12929aa0bbc61946d3804982acf887786a7cb/include/mpv/render_gl.h#L91
-            #[cfg(target_os = "linux")]
-            if let Ok(display_wrapper) = display.clone().downcast::<X11Display>() {
-                render_params.push(RenderParam::X11Display(
-                    unsafe { display_wrapper.xdisplay() } as *const c_void,
-                ));
-            } else if let Some(display_wrapper) = display.clone().downcast::<WaylandDisplay>().ok()
-                && let Some(wl_display) = display_wrapper.wl_display()
-            {
-                render_params.push(RenderParam::WaylandDisplay(
-                    wl_display.id().as_ptr() as *const c_void
-                ));
+        pub fn prepare(&self, page: &MPVPage) -> Result<()> {
+            if self.renderer.borrow().is_some() {
+                return Ok(());
             }
-
-            let tmpv = self.mpv();
-            let mut handle = tmpv.mpv.ctx;
-            let mut ctx = RenderContext::new(unsafe { handle.as_mut() }, render_params)
-                .expect("Failed creating render context");
-
-            ctx.set_update_callback(|| {
-                let _ = RENDER_UPDATE.tx.send(true);
+            let obj = self.obj();
+            // The stack has made the player visible. The top-level renderer can
+            // be Vulkan or software. Always use GLArea's own GDK GL context.
+            if !obj.is_realized() {
+                WidgetExt::realize(&*obj);
+            }
+            if let Some(error) = obj.error() {
+                anyhow::bail!("GTK GLArea: {error}");
+            }
+            let context = obj.context().context("missing GLArea context")?;
+            obj.make_current();
+            ensure!(
+                GLContext::current().as_ref() == Some(&context),
+                "could not make GLArea current"
+            );
+            let gl = Gl::load(&context)?;
+            let events = self.mpv.start()?;
+            let (tx, rx) = flume::bounded(1);
+            let renderer = self
+                .mpv
+                .with_handle(|mpv| Renderer::new(mpv, gl, &context, tx))?;
+            self.renderer.replace(Some(renderer));
+            self.events.replace(Some(page.listen_events(events)));
+            let weak = obj.downgrade();
+            glib::spawn_future_local(async move {
+                while rx.recv_async().await.is_ok() {
+                    let Some(obj) = weak.upgrade() else { break };
+                    obj.queue_render();
+                }
             });
-
-            tmpv.ctx.replace(Some(ctx));
-
-            tmpv.process_events();
+            Ok(())
         }
 
-        fn glow_cxt(&self) -> &glow::Context {
-            self.ctx.get_or_init(|| unsafe {
-                glow::Context::from_loader_function(epoxy::get_proc_addr)
-            })
+        pub fn shutdown(&self) {
+            if let Some(events) = self.events.take() {
+                events.abort();
+            }
+            self.failed.set(false);
+            if let Some(renderer) = self.renderer.take() {
+                let obj = self.obj();
+                obj.make_current();
+                drop(renderer);
+            }
+            self.mpv.shutdown();
         }
-    }
-
-    fn get_proc_address(_ctx: &GLContext, name: &str) -> *mut c_void {
-        epoxy::get_proc_addr(name) as *mut c_void
     }
 }
 
@@ -224,28 +177,11 @@ impl MPVGLArea {
     }
 
     pub fn play(&self, url: &str, start_seconds: f64) {
-        let url = url.to_owned();
-
-        spawn(glib::clone!(
-            #[weak(rename_to = obj)]
-            self,
-            async move {
-                let mpv = &obj.imp().mpv();
-
-                mpv.event_thread_alive
-                    .store(ACTIVE, std::sync::atomic::Ordering::SeqCst);
-                atomic_wait::wake_all(&*mpv.event_thread_alive);
-
-                let url = JELLYFIN_CLIENT.get_streaming_url(&url).await;
-
-                info!("Starting video playback");
-                mpv.set_start(start_seconds);
-
-                mpv.load_video(&url);
-
-                mpv.pause(false);
-            }
-        ));
+        let mpv = self.imp().mpv();
+        tracing::info!("Starting video playback");
+        mpv.set_start(start_seconds);
+        mpv.load_video(url);
+        mpv.pause(false);
     }
 
     pub fn add_sub(&self, url: &str) {
@@ -270,10 +206,6 @@ impl MPVGLArea {
 
     pub fn set_aid(&self, value: TrackSelection) {
         self.imp().mpv().set_aid(value)
-    }
-
-    pub fn get_track_id(&self, type_: &str) -> i64 {
-        self.imp().mpv().get_track_id(type_)
     }
 
     pub fn set_sid(&self, value: TrackSelection) {

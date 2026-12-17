@@ -82,6 +82,9 @@ pub fn run() -> gtk::glib::ExitCode {
     textdomain(GETTEXT_PACKAGE).expect("Invalid string passed to textdomain");
 
     adw::init().expect("Failed to initialize Adwaita");
+    // GTK initializes the process locale. libmpv requires C numeric formatting.
+    // Use libc's platform constant (LC_NUMERIC is 4 on Windows) before workers start.
+    unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()) };
     register_gio_resources();
 
     widgets::init();
