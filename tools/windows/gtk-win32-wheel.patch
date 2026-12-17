@@ -1,0 +1,90 @@
+--- a/gtk/gtkscrolledwindow.c
++++ b/gtk/gtkscrolledwindow.c
+@@ -26,6 +26,10 @@
+ 
+ #include "gtkscrolledwindow.h"
+ 
++#ifdef GDK_WINDOWING_WIN32
++#include <windows.h>
++#endif
++
+ #include "gtkadjustment.h"
+ #include "gtkadjustmentprivate.h"
+ #include "gtkbuildable.h"
+@@ -1448,6 +1452,64 @@
+   return changed;
+ }
+ 
++#ifdef GDK_WINDOWING_WIN32
++/* Win32 reports detents as multiples of 120, normalized to 1 by GDK.
++ * DirectManipulation uses surface units. Leave those, smooth gestures and
++ * high-resolution partial detents on GTK's direct/kinetic path. */
++static gboolean
++is_wheel_detent (GtkEventControllerScroll *scroll,
++                 double                    dx,
++                 double                    dy)
++{
++  GdkEvent *event = gtk_event_controller_get_current_event (GTK_EVENT_CONTROLLER (scroll));
++
++  return event && gtk_event_controller_scroll_get_unit (scroll) == GDK_SCROLL_UNIT_WHEEL &&
++         gdk_scroll_event_get_direction (event) != GDK_SCROLL_SMOOTH &&
++         ((dx != 0) != (dy != 0)) && trunc (dx) == dx && trunc (dy) == dy;
++}
++
++static gboolean
++scroll_wheel_detent (GtkScrolledWindow        *sw,
++                     GtkEventControllerScroll *scroll,
++                     double                    dx,
++                     double                    dy)
++{
++  GdkModifierType state = gtk_event_controller_get_current_event_state (GTK_EVENT_CONTROLLER (scroll));
++  gboolean horizontal = (dx != 0) != ((state & GDK_SHIFT_MASK) != 0);
++  GtkAdjustment *adj;
++  UINT lines = 3;
++  BOOL animate = TRUE;
++  double step, current, target, delta = dx + dy;
++
++  if (horizontal ? !may_hscroll (sw) : !may_vscroll (sw))
++    return GDK_EVENT_PROPAGATE;
++
++  adj = horizontal ? gtk_scrolled_window_get_hadjustment (sw)
++                   : gtk_scrolled_window_get_vadjustment (sw);
++  SystemParametersInfoW (SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
++  if (lines == 0)
++    return GDK_EVENT_STOP;
++
++  /* Preserve GTK's viewport-relative distance at the Windows default. */
++  step = get_wheel_detent_scroll_step (sw, horizontal ? GTK_ORIENTATION_HORIZONTAL
++                                                     : GTK_ORIENTATION_VERTICAL) / 3.0;
++  delta *= MIN (lines * step, gtk_adjustment_get_page_size (adj));
++  current = gtk_adjustment_get_value (adj);
++  target = gtk_adjustment_get_target_value (adj);
++  /* Accumulate rapid notches, but reverse immediately from the visible position. */
++  if ((target - current) * delta < 0)
++    target = current;
++
++  SystemParametersInfoW (SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
++  if (animate && gtk_widget_should_animate (GTK_WIDGET (sw)))
++    gtk_adjustment_animate_to_value (adj, target + delta);
++  else
++    gtk_adjustment_set_value (adj, target + delta);
++
++  return GDK_EVENT_STOP;
++}
++#endif
++
+ static gboolean
+ scroll_controller_scroll (GtkEventControllerScroll *scroll,
+                           double                    delta_x,
+@@ -1458,6 +1520,11 @@
+     gtk_scrolled_window_get_instance_private (scrolled_window);
+   gboolean scrolled_in_non_scrollable_dir = FALSE;
+ 
++#ifdef GDK_WINDOWING_WIN32
++  if (is_wheel_detent (scroll, delta_x, delta_y))
++    return scroll_wheel_detent (scrolled_window, scroll, delta_x, delta_y);
++#endif
++
+   if (!may_hscroll (scrolled_window) &&
+       !may_vscroll (scrolled_window))
+     return GDK_EVENT_PROPAGATE;

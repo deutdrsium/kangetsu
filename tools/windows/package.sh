@@ -29,7 +29,7 @@ while read -r lang; do
 done < <(tr -d '\r' < "$root/po/LINGUAS" | grep -v '^$')
 (cd /ucrt64/share && cp --parents locale/*/LC_MESSAGES/{glib20,libadwaita,gstreamer-1.0}.mo "$OLDPWD/share/")
 (cd "$gtk/share" && cp --parents locale/*/LC_MESSAGES/gtk40.mo "$OLDPWD/share/")
-cp "$gtk"/{COPYING,source.sha256,gtk-win32-dpi.patch} share/licenses/gtk4/
+cp "$gtk"/{COPYING,source.sha256,gtk-win32-dpi.patch,gtk-win32-wheel.patch} share/licenses/gtk4/
 cp /ucrt64/share/glib-2.0/schemas/*.xml "$root/resources/$app.gschema.xml" share/glib-2.0/schemas/
 cp "$gtk"/share/glib-2.0/schemas/*.xml share/glib-2.0/schemas/
 glib-compile-schemas.exe --strict share/glib-2.0/schemas
