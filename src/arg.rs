@@ -15,8 +15,11 @@ use tracing_subscriber::fmt::time::ChronoLocal;
 
 use crate::dyn_event;
 
-/// gl renderer will glitch on fractional scaling
-/// vulkan renderer has poor performance
+#[cfg(windows)]
+// DirectComposition preserves transparent window and popover shadows with
+// Vulkan. The WGL path can present those regions as opaque black.
+const DEFAULT_RENDERER: &str = "vulkan";
+#[cfg(not(windows))]
 const DEFAULT_RENDERER: &str = "ngl";
 
 #[derive(Parser, Debug)]
@@ -81,15 +84,25 @@ impl Args {
 
     /// Set the GSK renderer environment variable
     fn init_gsk_renderer(&self) {
-        if let Some(renderer) = self.gsk_renderer.as_deref() {
-            info!("Setting GSK_RENDERER to {}", renderer);
-            unsafe { std::env::set_var("GSK_RENDERER", renderer) };
-            return;
-        }
-
-        if std::env::var("GSK_RENDERER").is_err() {
-            info!("Falling back to default GSK_RENDERER: {}", DEFAULT_RENDERER);
-            unsafe { std::env::set_var("GSK_RENDERER", DEFAULT_RENDERER) };
+        let renderer = self
+            .gsk_renderer
+            .clone()
+            .or_else(|| env::var("GSK_RENDERER").ok())
+            .unwrap_or_else(|| DEFAULT_RENDERER.to_owned());
+        info!("Setting GSK_RENDERER to {renderer}");
+        // Set before GTK starts. The private Win32 GTK requires DirectComposition
+        // for both GPU renderers. Keep Cairo available without it for recovery.
+        unsafe {
+            env::set_var("GSK_RENDERER", &renderer);
+            #[cfg(windows)]
+            if matches!(renderer.as_str(), "gl" | "ngl" | "vulkan") {
+                let mut flags = env::var_os("GDK_DEBUG").unwrap_or_default();
+                if !flags.is_empty() {
+                    flags.push(",");
+                }
+                flags.push("dcomp");
+                env::set_var("GDK_DEBUG", flags);
+            }
         }
     }
 

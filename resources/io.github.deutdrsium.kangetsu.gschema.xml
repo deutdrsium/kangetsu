@@ -9,6 +9,14 @@
       <default>-1</default>
       <summary>Default window height</summary>
     </key>
+    <key name="window-monitor" type="s">
+      <default>''</default>
+      <summary>Last Windows display device</summary>
+    </key>
+    <key name="window-placements" type="a{s(iiii)}">
+      <default>{}</default>
+      <summary>Normal window offsets and size in logical pixels by Windows display</summary>
+    </key>
     <key name="is-maximized" type="b">
       <default>false</default>
       <summary>Default window maximized behaviour</summary>

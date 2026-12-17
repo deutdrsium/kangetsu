@@ -553,6 +553,8 @@ impl Window {
     pub fn save_window_state(&self) -> Result<(), glib::BoolError> {
         let (width, height) = self.default_size();
         SETTINGS.set_window_dismension(width, height)?;
+        #[cfg(windows)]
+        crate::window_placement::save(self)?;
 
         SETTINGS.set_is_maximized(self.is_maximized())?;
         SETTINGS.set_is_fullscreen(self.is_fullscreen())?;
@@ -561,8 +563,11 @@ impl Window {
     }
 
     pub fn load_window_state(&self) {
-        let (width, height) = SETTINGS.window_dismension();
-        self.set_default_size(width, height);
+        #[cfg(not(windows))]
+        {
+            let (width, height) = SETTINGS.window_dismension();
+            self.set_default_size(width, height);
+        }
 
         if SETTINGS.is_maximized() {
             self.maximize();

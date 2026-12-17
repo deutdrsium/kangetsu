@@ -1,1 +1,3 @@
 tools/windows/*.sh text eol=lf
+# Unified diff context lines begin with a space, including empty lines.
+tools/windows/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

@@ -17,7 +17,7 @@ use crate::{
 };
 
 mod imp {
-    use std::ffi::c_void;
+    use std::{cell::Cell, ffi::c_void};
 
     #[cfg(target_os = "linux")]
     use gdk_wayland::{
@@ -60,6 +60,7 @@ mod imp {
         pub mpv: TsukimiMPV,
 
         pub ctx: OnceCell<glow::Context>,
+        buffer_size: Cell<(i32, i32)>,
     }
 
     #[glib::object_subclass]
@@ -114,15 +115,30 @@ mod imp {
     }
 
     impl GLAreaImpl for MPVGLArea {
+        fn resize(&self, width: i32, height: i32) {
+            // GTK reports device pixels, including fractional scale and rounding.
+            self.parent_resize(width, height);
+            self.buffer_size.set((width, height));
+
+            #[cfg(windows)]
+            if std::env::var_os("KANGETSU_DPI_LOG").is_some() {
+                let mut viewport = [0; 4];
+                // GLArea makes its context current before emitting resize.
+                unsafe { self.glow_cxt().get_parameter_i32_slice(glow::VIEWPORT, &mut viewport) };
+                tracing::info!(
+                    "GLArea logical={}x{} buffer={width}x{height} viewport={viewport:?}",
+                    self.obj().width(), self.obj().height(),
+                );
+            }
+        }
+
         fn render(&self, _context: &GLContext) -> glib::Propagation {
             let binding = self.mpv().ctx.borrow();
             let Some(ctx) = binding.as_ref() else {
                 return glib::Propagation::Stop;
             };
 
-            let factor = self.obj().scale_factor();
-            let width = self.obj().width() * factor;
-            let height = self.obj().height() * factor;
+            let (width, height) = self.buffer_size.get();
 
             unsafe {
                 let fbo = self.glow_cxt().get_parameter_i32(glow::FRAMEBUFFER_BINDING);

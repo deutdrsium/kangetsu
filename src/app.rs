@@ -43,17 +43,29 @@ mod imp {
             self.parent_activate();
 
             let window = crate::Window::new(&self.obj());
+            #[cfg(windows)]
+            let placement = crate::window_placement::prepare(&window);
+            #[cfg(not(windows))]
             window.load_window_state();
             #[cfg(windows)]
             if std::env::var_os("KANGETSU_DPI_LOG").is_some() {
                 window.connect_map(|window| {
+                    if let Some(renderer) = window.renderer() {
+                        tracing::info!("Active GSK renderer={}", renderer.type_().name());
+                    }
                     if let Some(surface) = window.surface() {
                         log_dpi(&surface);
-                        surface.connect_enter_monitor(|surface, _| log_dpi(surface));
+                        surface.connect_scale_notify(log_dpi);
                     }
                 });
             }
             window.present();
+            #[cfg(windows)]
+            {
+                // Win32 overwrites pre-map positions with CW_USEDEFAULT.
+                placement.restore(&window);
+                window.load_window_state();
+            }
         }
     }
 
@@ -89,15 +101,9 @@ mod imp {
 
 #[cfg(windows)]
 fn log_dpi(surface: &gtk::gdk::Surface) {
-    use glib::translate::ToGlibPtr;
-    use windows::Win32::{Foundation::HWND, UI::HiDpi::GetDpiForWindow};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
-    unsafe extern "C" {
-        fn gdk_win32_surface_get_handle(surface: *mut gtk::gdk::ffi::GdkSurface) -> HWND;
-    }
-
-    // The Win32 backend owns the HWND for the lifetime of the mapped surface.
-    let dpi = unsafe { GetDpiForWindow(gdk_win32_surface_get_handle(surface.to_glib_none().0)) };
+    let dpi = unsafe { GetDpiForWindow(crate::window_placement::hwnd(surface)) };
     let settings = gtk::Settings::for_display(&surface.display());
     tracing::info!(
         "GTK {}.{}.{} GetDpiForWindow={} GDK surface scale={} gtk-xft-dpi={} gtk-font-name={}",

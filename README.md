@@ -15,7 +15,13 @@ pwsh -File tools/windows/build.ps1
 
 Extract all of `dist/kangetsu-portable.zip` and run `kangetsu-portable\bin\Kangetsu.exe`. No installer is needed. The build uses Cargo.lock, Rust 1.100.1, a SHA-256 checked libmpv archive and a `testing` placeholder. MSYS2 rolls forward. Each zip records the native package versions in `msys2-packages.txt`.
 
-To record display diagnostics at startup and when entering another monitor, run from the extracted folder before signing in.
+The Windows build compiles [GTK 4.25.1](https://download.gnome.org/sources/gtk/4.25/gtk-4.25.1.tar.xz) with Meson in `target/gtk`. This development release adds native per-monitor fractional scaling and reads the Windows accessibility text size. The [Win32 patch](tools/windows/gtk-win32-dpi.patch) fixes popup and transient dialog placement across different DPIs and notifies GLArea when only the surface scale changes. MSYS2 still supplies the GTK SDK and libadwaita. The portable app uses the private GTK DLL, translations and schemas. `share/licenses/gtk4` includes its source checksum and patch. The build cache depends on the build script, patch and native package versions.
+
+On Windows the default is Vulkan with DirectComposition. GTK uses the current monitor’s refresh rate for animations. To try OpenGL, launch `Kangetsu.exe --gsk-renderer gl`. Some Windows drivers show black window or popup margins with OpenGL. If the window is blank or has artifacts, use `--gsk-renderer cairo` for software rendering without automatic DirectComposition. The command line takes precedence over `GSK_RENDERER`. `ngl` is an alias for `gl` in this GTK version.
+
+Text uses the Windows UI font and Pango’s native DirectWrite path when available. GTK keeps grayscale antialiasing, slight hinting and fractional spacing. The GPU glyph cache gives partially covered pixels a little more weight. Set `$env:KANGETSU_TEXT_CONTRAST = '0'` before launch to use GTK’s original coverage. This adjustment skips color glyphs and the CPU renderer.
+
+To record display diagnostics at startup and when changing scale, run from the extracted folder before signing in. This also logs the active GSK renderer and the GLArea pixel buffer size and viewport on resize. Keep logs private.
 
 ```powershell
 $env:KANGETSU_DPI_LOG = '1'

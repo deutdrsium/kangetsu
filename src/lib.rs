@@ -4,6 +4,8 @@ use std::{
 };
 
 mod app;
+#[cfg(windows)]
+mod window_placement;
 mod arg;
 mod config;
 mod gstl;
