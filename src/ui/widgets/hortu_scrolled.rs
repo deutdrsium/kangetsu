@@ -146,7 +146,12 @@ mod imp {
             self.diffview
                 .scroll()
                 .fix()
-                .set_hscrollbar_policy(gtk::PolicyType::Never);
+                .set_hscrollbar_policy(if cfg!(windows) {
+                    // Keep scrolling enabled while hiding the native scrollbar.
+                    gtk::PolicyType::External
+                } else {
+                    gtk::PolicyType::Never
+                });
             self.diffview.configure(
                 |tu_obj: &TuObject| tu_obj.item().key(),
                 |_tu_obj: &TuObject| {
