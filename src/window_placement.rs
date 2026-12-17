@@ -46,7 +46,8 @@ fn monitor(handle: HMONITOR) -> Option<Monitor> {
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     let (mut x, mut y) = (0, 0);
     unsafe {
-        GetMonitorInfoW(handle, &mut info.monitorInfo).ok().ok()?;
+        // cbSize requests the full extended structure, including szDevice.
+        GetMonitorInfoW(handle, (&raw mut info).cast()).ok().ok()?;
         GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut x, &mut y).ok()?;
     }
     Some(Monitor {
@@ -121,16 +122,19 @@ pub fn prepare(window: &Window) -> Placement {
         return Placement(None);
     };
     let saved = SETTINGS.get::<Placements>(PLACEMENTS);
-    let &(x, y, w, h) = saved
-        .get(&display.device)
-        .unwrap_or(&(0, 0, initial.0, initial.1));
+    let previous = saved.get(&display.device).copied();
+    let (w, h) = previous.map(|(_, _, w, h)| (w, h)).unwrap_or(initial);
     // Reserve room for CSD shadows. GTK default_size excludes them.
     let available = |pixels| (pixels as f64 / display.scale).floor() as i32 - 50;
     let work = display.work;
-    window.set_default_size(
-        w.min(available(work.right - work.left)).max(500),
-        h.min(available(work.bottom - work.top)).max(350),
-    );
+    let width = available(work.right - work.left);
+    let height = available(work.bottom - work.top);
+    let w = w.min(width).max(500);
+    let h = h.min(height).max(350);
+    window.set_default_size(w, h);
+    let (x, y) = previous
+        .map(|(x, y, _, _)| (x, y))
+        .unwrap_or(((width - w) / 2, (height - h) / 2));
     Placement(Some((display, x, y)))
 }
 

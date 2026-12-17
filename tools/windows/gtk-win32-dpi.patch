@@ -27,7 +27,19 @@
 +	    }
  
  	  x = center_on_rect.left + ((center_on_rect.right - center_on_rect.left) - (hwnd_rect.right - hwnd_rect.left)) / 2;
-@@ -1131,6 +1133,14 @@
+@@ -978,7 +980,10 @@
+   gdk_win32_surface_do_move_resize (surface,
+                                     gdk_win32_surface_to_application (impl, x),
+                                     gdk_win32_surface_to_application (impl, y),
+-                                    surface->width, surface->height);
++                                    /* A window restored to another display can move before
++                                     * its initial allocation has been committed. */
++                                    surface->width <= 1 ? MAX (1, impl->next_layout.configured_width) : surface->width,
++                                    surface->height <= 1 ? MAX (1, impl->next_layout.configured_height) : surface->height);
+ 
+   /* Re-base an in-flight CSD drag, or the next motion lurches off the pointer. */
+   {
+@@ -1131,6 +1136,14 @@
    x += final_rect.x;
    y += final_rect.y;
  
