@@ -1,0 +1,60 @@
+--- a/gdk/win32/gdksurface-win32.c
++++ b/gdk/win32/gdksurface-win32.c
+@@ -647,12 +647,7 @@
+ 	{
+ 	  GdkSurface *owner = impl->transient_owner;
+-	  /* Center on transient parent */
+-	  center_on_rect.left = gdk_win32_surface_to_device (impl, owner->x);
+-	  center_on_rect.top = gdk_win32_surface_to_device (impl, owner->y);
+-	  center_on_rect.right = center_on_rect.left + gdk_win32_surface_to_device (impl, owner->width);
+-	  center_on_rect.bottom = center_on_rect.top + gdk_win32_surface_to_device (impl, owner->height);
+-
+-	  _gdk_win32_adjust_client_rect (GDK_SURFACE (owner), &center_on_rect);
+-	  center = TRUE;
++	  /* The transient HWND can still have the primary monitor's DPI.
++	   * Get the parent's actual desktop rectangle in device pixels. */
++	  center = GetWindowRect (GDK_SURFACE_HWND (owner), &center_on_rect);
+ 	}
+       else
+@@ -666,3 +661,10 @@
+ 	  GetWindowRect (GDK_SURFACE_HWND (surface), &hwnd_rect);
++	  if (impl->transient_owner != NULL)
++	    {
++	      UINT dpi = GDK_WIN32_SURFACE (impl->transient_owner)->surface_dpi.dpi;
++	      hwnd_rect.right = MulDiv (hwnd_rect.right - hwnd_rect.left, dpi, impl->surface_dpi.dpi);
++	      hwnd_rect.bottom = MulDiv (hwnd_rect.bottom - hwnd_rect.top, dpi, impl->surface_dpi.dpi);
++	      hwnd_rect.left = hwnd_rect.top = 0;
++	    }
+ 
+ 	  x = center_on_rect.left + ((center_on_rect.right - center_on_rect.left) - (hwnd_rect.right - hwnd_rect.left)) / 2;
+@@ -1131,6 +1133,14 @@
+   x += final_rect.x;
+   y += final_rect.y;
+ 
++  /* Root coordinates above are in the parent's logical units. A new popup
++   * starts at (0,0) on the primary monitor, and a reused popup can still be
++   * on the previous monitor. Move it to the anchor using the parent's DPI
++   * first so WM_DPICHANGED updates its own DPI before sizing it. */
++  GdkWin32Dpi *parent_dpi = &GDK_WIN32_SURFACE (surface->parent)->surface_dpi;
++  if (!gdk_win32_dpi_equal (&GDK_WIN32_SURFACE (surface)->surface_dpi, parent_dpi))
++    _gdk_win32_surface_move_for_dpi (surface, x, y, parent_dpi);
++
+   if (final_rect.width != surface->width ||
+       final_rect.height != surface->height)
+     {
+--- a/gdk/win32/gdkevents-win32.c
++++ b/gdk/win32/gdkevents-win32.c
+@@ -1337,7 +1337,13 @@
+   if (gdk_win32_dpi_equal (&impl->surface_dpi, &new_dpi))
+     return;
+ 
++  /* GtkGLArea listens to notify::scale to reallocate its framebuffer even
++   * when both the logical allocation and integer scale factor stay fixed. */
++  int old_factor = gdk_surface_get_scale_factor (surface);
+   impl->surface_dpi = new_dpi;
++  g_object_notify (G_OBJECT (surface), "scale");
++  if (old_factor != gdk_surface_get_scale_factor (surface))
++    g_object_notify (G_OBJECT (surface), "scale-factor");
+ 
+   gdk_win32_surface_dpi_changed (surface,
+                                  rect->left, rect->top,

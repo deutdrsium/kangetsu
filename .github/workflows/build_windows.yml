@@ -18,6 +18,16 @@ jobs:
       - name: Install UCRT64, Rust and libmpv dependencies
         shell: pwsh
         run: ./tools/windows/setup-toolchain.ps1
+      - name: Fingerprint GTK recipe and UCRT64 dependencies
+        id: gtk
+        shell: pwsh
+        run: |
+          $key = & C:\msys64\usr\bin\bash.exe tools/windows/build-gtk.sh --cache-key
+          "key=$key" >> $env:GITHUB_OUTPUT
+      - uses: actions/cache@v5
+        with:
+          path: target/gtk/install
+          key: gtk-ucrt64-${{ steps.gtk.outputs.key }}
       - name: Build and test portable archive
         shell: pwsh
         run: ./tools/windows/build.ps1

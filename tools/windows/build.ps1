@@ -9,6 +9,7 @@ try {
     $env:DANDANAPI_SECRET_KEY = 'testing'
     $env:CARGO_TARGET_DIR = "$PWD\target"
     $env:RUSTUP_TOOLCHAIN = '1.100.1-x86_64-pc-windows-gnu'
+    & C:\msys64\usr\bin\bash.exe tools/windows/build-gtk.sh
     cargo.exe build --release --locked
     & C:\msys64\usr\bin\bash.exe tools/windows/package.sh
     Push-Location dist

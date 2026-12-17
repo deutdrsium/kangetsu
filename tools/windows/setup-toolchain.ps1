@@ -23,7 +23,7 @@ if (!$PackagesInstalled) {
     }
     # The runtime update can terminate its own shell. Finish in a fresh session.
     & "$msys\usr\bin\bash.exe" -lc 'pacman -Syu --noconfirm'
-    & "$msys\usr\bin\bash.exe" -lc 'pacman -Syu --noconfirm && pacman -S --noconfirm --needed curl mingw-w64-ucrt-x86_64-{pkgconf,libadwaita,gstreamer,glib2,gst-plugins-base,gst-plugins-good,gst-plugins-bad,gst-plugins-ugly,gst-libav,gcc,gettext-tools}'
+    & "$msys\usr\bin\bash.exe" -lc 'pacman -Syu --noconfirm && pacman -S --noconfirm --needed curl patch mingw-w64-ucrt-x86_64-{pkgconf,libadwaita,gstreamer,glib2,gst-plugins-base,gst-plugins-good,gst-plugins-bad,gst-plugins-ugly,gst-libav,gcc,gettext-tools,meson,sassc,shaderc,vulkan-headers}'
 }
 if (!(Get-Command rustup.exe -ErrorAction SilentlyContinue)) {
     $init = Get-VerifiedFile 'https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-msvc/rustup-init.exe' '38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db'
