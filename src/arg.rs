@@ -16,7 +16,9 @@ use tracing_subscriber::fmt::time::ChronoLocal;
 use crate::dyn_event;
 
 #[cfg(windows)]
-const DEFAULT_RENDERER: &str = "gl";
+// DirectComposition preserves transparent window and popover shadows with
+// Vulkan. The WGL path can present those regions as opaque black.
+const DEFAULT_RENDERER: &str = "vulkan";
 #[cfg(not(windows))]
 const DEFAULT_RENDERER: &str = "ngl";
 
