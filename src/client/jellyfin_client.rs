@@ -108,9 +108,36 @@ pub struct Session {
     pub url: Option<Url>,
     pub headers: reqwest::header::HeaderMap,
     pub server_name_hash: String,
+    prompted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Session {
+    fn prompt_login(self: Arc<Self>) {
+        if self
+            .prompted
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        gtk::glib::idle_add_once(move || {
+            use gtk::prelude::*;
+            if Arc::ptr_eq(&self, &JELLYFIN_CLIENT.session.load_full())
+                && let Some(window) = gtk::gio::Application::default()
+                    .and_downcast::<gtk::Application>()
+                    .and_then(|app| {
+                        app.windows()
+                            .into_iter()
+                            .find_map(|w| w.downcast::<crate::Window>().ok())
+                    })
+            {
+                crate::ui::widgets::account_add::AccountWindow::reauthenticate(
+                    &window,
+                    &self.account,
+                );
+            }
+        });
+    }
+
     fn empty() -> Self {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("Accept-Encoding", HeaderValue::from_static("gzip"));
@@ -130,6 +157,7 @@ impl Session {
             url: None,
             headers,
             server_name_hash: String::new(),
+            prompted: Default::default(),
         }
     }
 }
@@ -169,6 +197,16 @@ impl JellyfinClient {
         self.session.load()
     }
 
+    pub fn forget_account(&self, account: &Account) {
+        self.session.rcu(|session| {
+            if session.account.servername == account.servername {
+                Arc::new(Session::empty())
+            } else {
+                session.clone()
+            }
+        });
+    }
+
     fn server_type(&self) -> ServerType {
         self.session.load().account.server_type.unwrap_or_default()
     }
@@ -181,31 +219,39 @@ impl JellyfinClient {
             url.join("emby/")?
         };
 
+        let mut account = account.clone();
+        #[cfg(windows)]
+        if account.access_token.is_empty() {
+            account.access_token = crate::wincred::read(&account).unwrap_or_default();
+        }
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("Accept-Encoding", HeaderValue::from_static("gzip"));
-        headers.insert(
-            "X-Emby-Token",
-            HeaderValue::from_str(&account.access_token)?,
-        );
-        headers.insert(
-            "X-Emby-authorization",
-            HeaderValue::from_str(&generate_jellyfin_authorization(
-                &account.user_id,
-                CLIENT_ID,
-                &DEVICE_NAME,
-                &DEVICE_ID,
-                version(),
-            ))?,
-        );
+        let mut token = HeaderValue::from_str(&account.access_token)?;
+        token.set_sensitive(true);
+        headers.insert("X-Emby-Token", token);
+        let mut authorization = HeaderValue::from_str(&generate_jellyfin_authorization(
+            &account.user_id,
+            CLIENT_ID,
+            &DEVICE_NAME,
+            &DEVICE_ID,
+            version(),
+        ))?;
+        authorization.set_sensitive(true);
+        headers.insert("X-Emby-authorization", authorization);
 
         self.session.store(Arc::new(Session {
             account: account.clone(),
             url: Some(url),
             headers,
             server_name_hash: generate_hash(&account.servername),
+            prompted: Default::default(),
         }));
 
         crate::ui::provider::set_admin(false);
+        if account.access_token.is_empty() {
+            self.session.load_full().prompt_login();
+            return Ok(());
+        }
         spawn_tokio_without_await(async move {
             match JELLYFIN_CLIENT.authenticate_admin().await {
                 Ok(r) => {
@@ -223,20 +269,18 @@ impl JellyfinClient {
         let mut url = Url::parse(url_str)?;
         url.set_port(Some(port.parse::<u16>().unwrap_or_default()))
             .map_err(|_| anyhow!("Failed to set port"))?;
+        anyhow::ensure!(
+            url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && matches!(url.scheme(), "http" | "https"),
+            "Invalid server address"
+        );
         let url = url.join("emby/")?;
-        self.session.rcu(|current| {
-            let mut session = (**current).clone();
+        self.session.rcu(|_| {
+            let mut session = Session::empty();
             session.url = Some(url.clone());
-            Arc::new(session)
-        });
-        Ok(())
-    }
-
-    pub fn header_change_token(&self, token: &str) -> Result<()> {
-        let token = HeaderValue::from_str(token)?;
-        self.session.rcu(|current| {
-            let mut session = (**current).clone();
-            session.headers.insert("X-Emby-Token", token.clone());
             Arc::new(session)
         });
         Ok(())
@@ -259,16 +303,9 @@ impl JellyfinClient {
             }
         };
 
-        let res_text = res.text().await?;
-        match serde_json::from_str(&res_text) {
-            Ok(json) => Ok(json),
-            Err(e) => Err(anyhow!(
-                "Request Path: {}\nFailed parsing response to json {}: {}",
-                path,
-                e,
-                res_text
-            )),
-        }
+        res.json()
+            .await
+            .map_err(|_| anyhow!("Invalid server response"))
     }
 
     pub async fn request_picture(
@@ -277,8 +314,7 @@ impl JellyfinClient {
         let request = self
             .prepare_request(Method::GET, path, params)?
             .header("If-None-Match", etag.unwrap_or_default());
-        let res = request.send().await?;
-        Ok(res)
+        self.send_request(request).await
     }
 
     pub async fn delete(&self, path: &str, params: &[(&str, &str)]) -> Result<Response> {
@@ -314,7 +350,10 @@ impl JellyfinClient {
         T: DeserializeOwned,
     {
         let response = self.post(path, params, body).await?.error_for_status()?;
-        let parsed = response.json::<T>().await?;
+        let parsed = response
+            .json::<T>()
+            .await
+            .map_err(|_| anyhow!("Invalid server response"))?;
         Ok(parsed)
     }
 
@@ -348,11 +387,20 @@ impl JellyfinClient {
     }
 
     async fn send_request(&self, request: RequestBuilder) -> Result<Response> {
+        let session = self.session.load_full();
+        let request = request.build().map_err(|e| anyhow!(e.to_user_facing()))?;
+        let authenticated = !session.account.access_token.is_empty()
+            && request.headers().get("X-Emby-Token") == session.headers.get("X-Emby-Token");
         let _permit = self.semaphore.acquire().await?;
-        request
-            .send()
+        let response = self
+            .client
+            .execute(request)
             .await
-            .map_err(|e| anyhow!(e.to_user_facing()))
+            .map_err(|e| anyhow!(e.to_user_facing()))?;
+        if authenticated && response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            session.prompt_login();
+        }
+        Ok(response)
     }
 
     pub async fn authenticate_admin(&self) -> Result<AuthenticateResponse> {
@@ -382,7 +430,6 @@ impl JellyfinClient {
         url.query_pairs_mut()
             .append_pair("Static", "true")
             .append_pair("deviceId", &DEVICE_ID)
-            .append_pair("api_key", &s.account.access_token)
             .append_pair("MediaSourceId", media_source_id);
         Ok(url.to_string())
     }
@@ -778,7 +825,35 @@ impl JellyfinClient {
     pub async fn get_streaming_url(&self, path: &str) -> String {
         let s = self.session();
         let url = s.url.as_ref().expect("URL not set");
-        url.join(path.trim_start_matches('/')).unwrap().to_string()
+        let Ok(mut stream) = url.join(path.trim_start_matches('/')) else {
+            return String::new();
+        };
+        if stream.origin() == url.origin() && stream.query().is_some() {
+            let params: Vec<_> = stream
+                .query_pairs()
+                .filter(|(key, _)| {
+                    !["api_key", "apiKey", "access_token", "X-Emby-Token"]
+                        .iter()
+                        .any(|k| key.eq_ignore_ascii_case(k))
+                })
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            stream.set_query(None);
+            if !params.is_empty() {
+                stream.query_pairs_mut().extend_pairs(params);
+            }
+        }
+        stream.into()
+    }
+
+    pub fn stream_token(&self, uri: &str) -> Option<String> {
+        let s = self.session();
+        let stream = Url::parse(uri).ok()?;
+        let token = &s.account.access_token;
+        (stream.origin() == s.url.as_ref()?.origin()
+            && !token.is_empty()
+            && !token.contains([',', '\r', '\n', '\\']))
+        .then(|| token.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1186,15 +1261,14 @@ impl JellyfinClient {
         self.request(&path, &params).await
     }
 
-    pub async fn change_password(&self, new_password: &str) -> Result<()> {
+    pub async fn change_password(&self, old_password: &str, new_password: &str) -> Result<()> {
         let s = self.session();
         let path = format!("Users/{}/Password", s.account.user_id);
-        let old_password = s.account.password.as_str();
         let body = json!({
             "CurrentPw": old_password,
             "NewPw": new_password
         });
-        self.post(&path, &[], body).await?;
+        self.post(&path, &[], body).await?.error_for_status()?;
         Ok(())
     }
 
@@ -1223,8 +1297,8 @@ impl JellyfinClient {
 
     pub async fn get_song_streaming_uri(&self, id: &str) -> String {
         let s = self.session();
-        s.url.as_ref().expect("URL not set").join(&format!("Audio/{}/universal?UserId={}&DeviceId={}&MaxStreamingBitrate=4000000&Container=opus,mp3|mp3,mp2,mp3|mp2,m4a|aac,mp4|aac,flac,webma,webm,wav|PCM_S16LE,wav|PCM_S24LE,ogg&TranscodingContainer=aac&TranscodingProtocol=hls&AudioCodec=aac&api_key={}&PlaySessionId=1715006733496&StartTimeTicks=0&EnableRedirection=true&EnableRemoteMedia=false",
-        id, s.account.user_id, *DEVICE_ID, s.account.access_token, )).unwrap().to_string()
+        s.url.as_ref().expect("URL not set").join(&format!("Audio/{}/universal?UserId={}&DeviceId={}&MaxStreamingBitrate=4000000&Container=opus,mp3|mp3,mp2,mp3|mp2,m4a|aac,mp4|aac,flac,webma,webm,wav|PCM_S16LE,wav|PCM_S24LE,ogg&TranscodingContainer=aac&TranscodingProtocol=hls&AudioCodec=aac&PlaySessionId=1715006733496&StartTimeTicks=0&EnableRedirection=true&EnableRemoteMedia=false",
+        id, s.account.user_id, *DEVICE_ID, )).unwrap().to_string()
     }
 
     pub async fn get_additional(&self, id: &str) -> Result<List> {
@@ -1395,17 +1469,45 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn stream_authentication_is_origin_scoped() {
+        let client = JellyfinClient {
+            client: Client::new(),
+            semaphore: tokio::sync::Semaphore::new(1),
+            session: ArcSwap::from_pointee(Session {
+                account: Account {
+                    access_token: "synthetic".into(),
+                    ..Account::default()
+                },
+                url: Some(Url::parse("https://media.example/emby/").unwrap()),
+                headers: Default::default(),
+                server_name_hash: String::new(),
+                prompted: Default::default(),
+            }),
+        };
+        let url = client
+            .get_streaming_url("test?API_KEY=synthetic&keep=1")
+            .await;
+        assert_eq!(url, "https://media.example/emby/test?keep=1");
+        assert!(client.stream_token(&url).is_some());
+        for external in [
+            "http://media.example/",
+            "https://media.example:8443/",
+            "https://cdn.example/",
+        ] {
+            assert!(client.stream_token(external).is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn search() {
         let _ = JELLYFIN_CLIENT.header_change_url("https://example.com", "443");
         let result = JELLYFIN_CLIENT.login("test", "test").await;
         match result {
             Ok(response) => {
-                println!("{}", response.access_token);
                 let account = Account {
                     servername: "test".to_string(),
                     server: "https://example.com".to_string(),
                     username: "inaha".to_string(),
-                    password: String::new(),
                     port: "443".to_string(),
                     user_id: response.user.id,
                     access_token: response.access_token,
@@ -1449,12 +1551,10 @@ mod tests {
         let result = JELLYFIN_CLIENT.login("inaha", "").await;
         match result {
             Ok(response) => {
-                println!("{}", response.access_token);
                 let account = Account {
                     servername: "test".to_string(),
                     server: "http://127.0.0.1".to_string(),
                     username: "inaha".to_string(),
-                    password: String::new(),
                     port: "8096".to_string(),
                     user_id: response.user.id,
                     access_token: response.access_token,

@@ -10,6 +10,7 @@ use gtk::{
 
 use super::{
     account_add::imp::ActionType,
+    utils::GlobalToast,
     window::Window,
 };
 use crate::{
@@ -122,43 +123,20 @@ impl ServerActionRow {
     #[template_callback]
     fn on_edit_clicked(&self) {
         let account = self.item().account();
-        let account_window = crate::ui::widgets::account_add::AccountWindow::new();
-        account_window
-            .imp()
-            .nav
-            .set_title(&gettextrs::gettext("Edit Server"));
-        account_window.set_action_type(ActionType::Edit);
-        account_window
-            .imp()
-            .old_account
-            .replace(Some(account.to_owned()));
-        account_window
-            .imp()
-            .username_entry
-            .set_text(&account.username);
-        account_window
-            .imp()
-            .password_entry
-            .set_text(&account.password);
-        account_window
-            .imp()
-            .servername_entry
-            .set_text(&account.servername);
-        account_window.imp().port_entry.set_text(&account.port);
-        account_window.imp().server_entry.set_text(&account.server);
-        account_window
-            .imp()
-            .server_type
-            .set_selected(account.server_type.unwrap_or_default().index());
+        let account_window =
+            crate::ui::widgets::account_add::AccountWindow::edit(&account, ActionType::Edit);
         account_window.present(self.root().as_ref());
     }
 
     #[template_callback]
     async fn on_delete_clicked(&self) {
         let account = self.item().account();
-        SETTINGS
-            .remove_account(account)
-            .expect("Failed to remove server");
+        if SETTINGS.remove_account(account).is_err() {
+            self.toast(gettextrs::gettext(
+                "Could not remove the saved account and credentials.",
+            ));
+            return;
+        }
         let root = self.root();
         let window = root
             .and_downcast_ref::<Window>()

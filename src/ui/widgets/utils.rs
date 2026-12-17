@@ -89,7 +89,7 @@ where
         let toast = adw::Toast::builder()
             .timeout(2)
             .use_markup(false)
-            .title(message.into())
+            .title(crate::redact::redact(&message.into()))
             .build();
         self.add_toast_inner(toast);
     }

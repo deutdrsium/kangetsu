@@ -54,6 +54,8 @@ mod imp {
         #[property(get, set, construct_only)]
         pub window: OnceCell<Window>,
         #[template_child]
+        pub current_password_entry: TemplateChild<adw::PasswordEntryRow>,
+        #[template_child]
         pub password_entry: TemplateChild<adw::PasswordEntryRow>,
         #[template_child]
         pub password_second_entry: TemplateChild<adw::PasswordEntryRow>,
@@ -229,7 +231,16 @@ impl AccountSettings {
             self.toast(gettext("Passwords do not match!"));
             return;
         }
-        match spawn_tokio(async move { JELLYFIN_CLIENT.change_password(&new_password).await }).await
+        let current = self.imp().current_password_entry.text();
+        self.imp().current_password_entry.set_text("");
+        self.imp().password_entry.set_text("");
+        self.imp().password_second_entry.set_text("");
+        match spawn_tokio(async move {
+            JELLYFIN_CLIENT
+                .change_password(&current, &new_password)
+                .await
+        })
+        .await
         {
             Ok(_) => {
                 self.toast(gettext(

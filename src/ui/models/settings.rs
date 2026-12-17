@@ -146,32 +146,42 @@ impl Settings {
         serde_json::from_str(self.string(Self::ACCOUNTS).as_ref()).unwrap_or_default()
     }
 
-    pub fn add_account(&self, account: Account) -> Result<(), glib::BoolError> {
+    pub fn save_account(&self, old: Option<Account>, mut account: Account) -> anyhow::Result<()> {
         let mut accounts = self.accounts();
-        if accounts.iter().any(|a| a.servername == account.servername) {
-            accounts.retain(|a| a.servername != account.servername);
+        let name = old.as_ref().unwrap_or(&account).servername.as_str();
+        let index = accounts.iter().position(|a| a.servername == name);
+        anyhow::ensure!(old.is_none() || index.is_some(), "Server no longer exists");
+        anyhow::ensure!(
+            !accounts
+                .iter()
+                .any(|a| a.servername != name && a.servername == account.servername),
+            "Server name already in use"
+        );
+        #[cfg(windows)]
+        {
+            crate::wincred::save(&account)?;
+            account.access_token.clear();
         }
-        accounts.push(account);
-        self.set_string(Self::ACCOUNTS, &accounts.to_string())
+        if let Some(index) = index {
+            #[cfg(windows)]
+            if !crate::wincred::same_target(&accounts[index], &account) {
+                crate::wincred::delete(&accounts[index])?;
+            }
+            accounts[index] = account;
+        } else {
+            accounts.push(account);
+        }
+        Ok(self.set_accounts(accounts)?)
     }
 
-    pub fn remove_account(&self, account: Account) -> Result<(), glib::BoolError> {
+    pub fn remove_account(&self, account: Account) -> anyhow::Result<()> {
         let mut accounts = self.accounts();
-        accounts.retain(|a| a != &account);
-        self.set_string(Self::ACCOUNTS, &accounts.to_string())
-    }
-
-    pub fn edit_account(
-        &self, old_account: Account, new_account: Account,
-    ) -> Result<(), glib::BoolError> {
-        let mut accounts = self.accounts();
-        if accounts.contains(&new_account) {
-            return Ok(());
-        }
-        if let Some(index) = accounts.iter().position(|a| a == &old_account) {
-            accounts[index] = new_account;
-        }
-        self.set_string(Self::ACCOUNTS, &accounts.to_string())
+        #[cfg(windows)]
+        crate::wincred::delete(&account)?;
+        accounts.retain(|a| a.servername != account.servername);
+        self.set_accounts(accounts)?;
+        crate::client::jellyfin_client::JELLYFIN_CLIENT.forget_account(&account);
+        Ok(())
     }
 
     pub fn set_accounts(&self, accounts: Vec<Account>) -> Result<(), glib::BoolError> {

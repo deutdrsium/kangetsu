@@ -12,17 +12,17 @@ impl UserFacingError for reqwest::Error {
             warn!("Request Error: {}", status_code);
             format!("Error: {status_code}")
         } else if self.is_decode() {
-            warn!("Request Decoding Error: {}", self);
-            format!("Decoding Error: {self}")
+            warn!("Request decoding error");
+            gettext("Invalid server response")
         } else if self.is_timeout() {
-            warn!("Request Timeout Error: {}", self);
+            warn!("Request timed out");
             gettext("Timeout Error, Check your internet connection")
         } else if self.is_connect() {
-            warn!("Request Connection Error: {}", self);
+            warn!("Request connection error");
             gettext("Connection Error, Check your internet connection")
         } else {
-            warn!("Request Error: {}", self);
-            format!("Error: {self}")
+            warn!("Request failed");
+            gettext("Request failed")
         }
     }
 }
@@ -30,7 +30,7 @@ impl UserFacingError for reqwest::Error {
 impl UserFacingError for std::boxed::Box<dyn std::error::Error> {
     fn to_user_facing(&self) -> String {
         warn!("Unknown Error: {}", self);
-        self.to_string()
+        crate::redact::redact(&self.to_string())
     }
 }
 
@@ -84,6 +84,6 @@ fn mpv_error_to_string(error: i32) -> &'static str {
 impl UserFacingError for anyhow::Error {
     fn to_user_facing(&self) -> String {
         warn!("Unknown Error: {:#}", self);
-        self.to_string()
+        crate::redact::redact(&self.to_string())
     }
 }

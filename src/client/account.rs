@@ -31,9 +31,9 @@ pub struct Account {
     pub servername: String,
     pub server: String,
     pub username: String,
-    pub password: String,
     pub port: String,
     pub user_id: String,
+    #[cfg_attr(windows, serde(default, skip_serializing))]
     pub access_token: String,
     pub server_type: Option<ServerType>,
 }

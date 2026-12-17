@@ -242,6 +242,11 @@
           <object class="AdwPreferencesGroup">
             <property name="title" translatable="true">Change Password</property>
             <child>
+              <object class="AdwPasswordEntryRow" id="current_password_entry">
+                <property name="title" translatable="yes">Current Password</property>
+              </object>
+            </child>
+            <child>
               <object class="AdwPasswordEntryRow" id="password_entry">
                 <property name="title" translatable="yes">New Password</property>
               </object>
